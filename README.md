@@ -248,11 +248,20 @@ trademark registration.
 ```bash
 pip install -e ".[dev,mcp]"
 ruff check src tests
+python -m compileall -q src tests
+mypy --platform linux
+mypy --platform win32
 pytest -q
 ```
 
 The suite uses a fixture corpus and a real Node fake validator. It does not touch
 the network or a real corpus. See [`CONTRIBUTING.md`](CONTRIBUTING.md).
+
+For a full handoff (history, architecture, provider protocols, what is missing,
+and the operator environment), read
+[`docs/PANDA-HARNESS-COMPLETE.md`](docs/PANDA-HARNESS-COMPLETE.md). The
+copy-paste instructions for a Claude Project are in
+[`docs/CLAUDE-PROJECT-INSTRUCTIONS.md`](docs/CLAUDE-PROJECT-INSTRUCTIONS.md).
 
 ## License
 
