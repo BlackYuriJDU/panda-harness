@@ -51,6 +51,9 @@ gateway (the PLE competition). Every change is opt-in; defaults are unchanged.
   metadata-only logs, usage reporting, cancel-safe final message). It moves to
   its own repository before submission.
 
+- `panda doctor` records the Node.js version it measured in the user-scoped cache,
+  so `panda status` can report it without running the binary.
+
 ### Changed
 
 - The `generic` endpoint profile accepts plain `http` base URLs outside
