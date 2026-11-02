@@ -50,6 +50,8 @@
       "steps",
       "text_chars",
       "tool_calls",
+      "tree_files",
+      "tree_sha256",
       "turn",
       "usage"
     ],
