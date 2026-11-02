@@ -12,6 +12,7 @@ redaction and only when the active policy allows the agent to read it back.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -36,6 +37,9 @@ MASK_PLACEHOLDER = (
     "file if the detail is still needed]"
 )
 _SAFE_ID = re.compile(r"[^A-Za-z0-9._-]+")
+# Trimming never drops the most recent messages (AGT-002).
+KEEP_RECENT_MESSAGES = 6
+TRIM_MARKER_PREFIX = "[contexto resumido:"
 
 LogFn = Callable[[str, dict[str, Any]], None]
 
@@ -86,6 +90,9 @@ class ContextAssembler:
         self._log = log
         self.chars_per_token = max(1, chars_per_token)
         self.results_dir = workspace.root / TOOL_RESULTS_RELATIVE
+        self._summary: dict[str, Any] | None = None
+        self._trimmed_total = 0
+        self._trimmed_tools: dict[str, int] = {}
 
     # ---- observability ----
     def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
@@ -213,38 +220,83 @@ class ContextAssembler:
     def trim(self, messages: list[dict[str, Any]]) -> int:
         budget = self._budget_chars()
         # The first user message is the goal and the last one is the current
-        # request: pin both so trimming can never drop them.
-        goal = next((message for message in messages if message.get("role") == "user"), None)
+        # request: pin both so trimming can never drop them. The running
+        # summary and the most recent messages stay too (AGT-002).
+        summary = self._summary if any(m is self._summary for m in messages) else None
+        if summary is None:
+            self._summary = None
+        goal = next((m for m in messages if m.get("role") == "user" and m is not summary), None)
         latest = next(
-            (message for message in reversed(messages) if message.get("role") == "user"), None
+            (m for m in reversed(messages) if m.get("role") == "user" and m is not summary),
+            None,
         )
-        dropped = 0
-        while len(messages) > 2 and _messages_chars(messages) > budget:
-            index = 1
-            while index < len(messages) and (messages[index] is goal or messages[index] is latest):
-                index += 1
-            if index >= len(messages):
-                break
-            head = messages.pop(index)
-            dropped += 1
-            if head.get("role") == "assistant" and head.get("tool_calls"):
-                # Keep tool results paired with their assistant message.
-                while index < len(messages) and messages[index].get("role") == "tool":
-                    messages.pop(index)
-                    dropped += 1
-            while index < len(messages) and messages[index].get("role") == "tool":
-                messages.pop(index)
-                dropped += 1
-        if dropped:
-            self._emit(
-                "context.trim",
-                {
-                    "dropped_messages": dropped,
-                    "budget_chars": budget,
-                    "chars": _messages_chars(messages),
-                },
-            )
-        return dropped
+        pinned = [m for m in (goal, latest, summary) if m is not None]
+        removed: list[dict[str, Any]] = []
+        # Drop the oldest messages outside the recent window first; only if that
+        # is not enough does the window itself give way, so the budget holds.
+        for keep_recent in (KEEP_RECENT_MESSAGES, 0):
+            while _messages_chars(messages) > budget:
+                index = next(
+                    (
+                        i
+                        for i in range(1, max(1, len(messages) - keep_recent))
+                        if not any(messages[i] is m for m in pinned)
+                    ),
+                    None,
+                )
+                if index is None:
+                    break
+                end = index + 1
+                if messages[index].get("role") in {"assistant", "tool"}:
+                    # A tool result goes with the assistant message that asked for it.
+                    while end < len(messages) and messages[end].get("role") == "tool":
+                        end += 1
+                removed.extend(messages[index:end])
+                del messages[index:end]
+        if removed:
+            self._record_trim(messages, removed, budget)
+        return len(removed)
+
+    def _record_trim(
+        self, messages: list[dict[str, Any]], removed: list[dict[str, Any]], budget: int
+    ) -> None:
+        for message in removed:
+            for call in message.get("tool_calls") or []:
+                name = call.get("function", {}).get("name", "?")
+                self._trimmed_tools[name] = self._trimmed_tools.get(name, 0) + 1
+        self._trimmed_total += len(removed)
+        tools = ", ".join(f"{n} x{c}" for n, c in sorted(self._trimmed_tools.items()))
+        content = f"{TRIM_MARKER_PREFIX} {self._trimmed_total} mensagens]" + (
+            f"\nferramentas usadas nas mensagens removidas: {tools}" if tools else ""
+        )
+        if self._summary is None:
+            # One visible marker in place of everything removed so far, right
+            # after the goal so the goal keeps its place at the front.
+            goal = next((i for i, m in enumerate(messages) if m.get("role") == "user"), None)
+            if goal is not None:
+                position = goal + 1
+            else:
+                position = 1 if messages and messages[0].get("role") == "system" else 0
+            self._summary = {"role": "user", "content": content}
+            messages.insert(position, self._summary)
+        else:
+            self._summary["content"] = content
+        self._emit(
+            "context.trim",
+            {
+                "dropped_messages": len(removed),
+                "removed": len(removed),
+                "removed_total": self._trimmed_total,
+                "removed_sha256": [
+                    hashlib.sha256(
+                        json.dumps(message, sort_keys=True, ensure_ascii=False).encode("utf-8")
+                    ).hexdigest()
+                    for message in removed
+                ],
+                "budget_chars": budget,
+                "chars": _messages_chars(messages),
+            },
+        )
 
     # ---- one assembly per step ----
     def assemble(self, messages: list[dict[str, Any]], *, step: int) -> AssemblyReport:

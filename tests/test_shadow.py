@@ -157,10 +157,13 @@ def test_agent_shadow_corpus_is_deterministic(tmp_path: Path) -> None:
     trim = expected["trim"]
     assert [case["window"] for case in trim] == [1024, 131_072]
     assert trim[0]["dropped"] == 6
-    assert [item["role"] for item in trim[0]["remaining"]] == ["system", "user", "user"]
+    # One visible marker after the goal stands for what was dropped (AGT-002).
+    assert [item["role"] for item in trim[0]["remaining"]] == ["system", "user", "user", "user"]
     assert [item["content"] for item in trim[0]["remaining"]] == [
         "system prompt",
         "goal that must survive",
+        "[contexto resumido: 6 mensagens]\n"
+        "ferramentas usadas nas mensagens removidas: read_file x3",
         "latest request",
     ]
     assert trim[1]["dropped"] == 0

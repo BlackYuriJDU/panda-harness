@@ -360,6 +360,10 @@ class Agent:
         self._ledger_failed = False
         self._ledger_error = ""
         self._repairs: dict[str, int] = {}
+        self._pinned: dict[str, Any] | None = None
+        self._summary: dict[str, Any] | None = None
+        self._trimmed_total = 0
+        self._trimmed_tools: dict[str, int] = {}
         # The tool context is shared: one policy, one session, one approver.
         if ctx is not None:
             if self.session is not None:
@@ -551,6 +555,23 @@ class Agent:
         self._emit("hook_message", hook=hook, chars=len(text))
         return True
 
+    def _oldest_removable(self) -> int | None:
+        """Index of the oldest message that trimming may drop, or None.
+
+        The system prompt, the first task instruction, the task of the current
+        turn, the running summary and the most recent messages are never dropped
+        (AGT-002).
+        """
+
+        instruction = self._instruction_index()
+        for index in range(1, max(1, len(self.messages) - TRIM_KEEP_RECENT)):
+            message = self.messages[index]
+            if index == instruction:
+                continue
+            if message is not self._pinned and message is not self._summary:
+                return index
+        return None
+
     def _trim(self) -> None:
         if self.context is not None:
             self.context.context_window = max(1, self.context_window)
@@ -563,20 +584,55 @@ class Agent:
         edited = False
         if _messages_chars(self.messages) > budget:
             edited = self._elide_tool_results(budget)
-        pin = self._instruction_index()
-        start = pin + 1 if pin is not None else 1
-        while len(self.messages) > start + 1 and _messages_chars(self.messages) > budget:
-            head = self.messages.pop(start)
+        removed: list[dict[str, Any]] = []
+        while _messages_chars(self.messages) > budget:
+            index = self._oldest_removable()
+            if index is None:
+                break
+            end = index + 1
+            if self.messages[index].get("role") in {"assistant", "tool"}:
+                # A tool result goes with the assistant message that asked for it.
+                while end < len(self.messages) and self.messages[end].get("role") == "tool":
+                    end += 1
+            removed.extend(self.messages[index:end])
+            del self.messages[index:end]
+        if removed:
+            self._record_trim(removed)
             edited = True
-            if head.get("role") == "assistant" and head.get("tool_calls"):
-                # Keep tool results paired with their assistant message.
-                while len(self.messages) > start and self.messages[start].get("role") == "tool":
-                    self.messages.pop(start)
-            while len(self.messages) > start and self.messages[start].get("role") == "tool":
-                self.messages.pop(start)
         if edited:
             self._drop_thinking()
         self.last_context_tokens = self.estimate_context_tokens()
+
+    def _record_trim(self, removed: list[dict[str, Any]]) -> None:
+        for message in removed:
+            for call in message.get("tool_calls") or []:
+                name = call.get("function", {}).get("name", "?")
+                self._trimmed_tools[name] = self._trimmed_tools.get(name, 0) + 1
+        self._trimmed_total += len(removed)
+        tools = ", ".join(f"{n} x{c}" for n, c in sorted(self._trimmed_tools.items()))
+        content = f"[contexto resumido: {self._trimmed_total} mensagens]" + (
+            f"\nferramentas usadas nas mensagens removidas: {tools}" if tools else ""
+        )
+        if self._summary is None:
+            self._summary = {"role": "user", "content": content}
+            self.messages.insert(1, self._summary)
+        else:
+            self._summary["content"] = content
+        self._log(
+            "context.trim",
+            {
+                "removed": len(removed),
+                "removed_total": self._trimmed_total,
+                "removed_sha256": [
+                    hashlib.sha256(
+                        json.dumps(message, sort_keys=True, ensure_ascii=False).encode("utf-8")
+                    ).hexdigest()
+                    for message in removed
+                ],
+                "chars_after": _messages_chars(self.messages),
+                "budget": self._context_budget_chars(),
+            },
+        )
 
     # ---- turn ----
     async def run_turn(self, user_message: str) -> TurnResult:
@@ -617,7 +673,9 @@ class Agent:
             else:
                 self._log("message.user", {"content": text, "chars": len(text)})
             self._emit("turn_start", turn=turn, model=self.model)
-            self.messages.append({"role": "user", "content": text})
+            task_message = {"role": "user", "content": text}
+            self.messages.append(task_message)
+            self._pinned = task_message
             # Only the local registry brokers MCP servers; a remote Toolset has none.
             ensure_mcp = getattr(self.tools, "ensure_mcp", None)
             if ensure_mcp is not None:
@@ -1027,6 +1085,9 @@ class Agent:
 
     def reset_conversation(self) -> None:
         self.messages = [self.messages[0]]
+        self._pinned = self._summary = None
+        self._trimmed_total = 0
+        self._trimmed_tools = {}
         self.last_context_tokens = 0
         self.last_usage = Usage()
 
