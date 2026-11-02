@@ -436,6 +436,11 @@ license is restrictive or unknown, and refuses `status: verified`; `claim_add`
 only accepts evidence/number ids that already exist; `number_add` only accepts
 an evidence id that already exists.
 
+**`grep` runs in a child process.** The regular expression is chosen by the model and
+can take exponential time while holding the interpreter lock, so the search runs in a
+separate process that is killed after 10 seconds; the tool then returns an error that
+suggests `fixed_strings`. Files are filtered by the `read` policy in the parent first.
+
 **Edits are byte-exact.** `edit_file` reads and writes bytes: the file's line ending
 (LF, CRLF or CR) is kept, a BOM and non-ASCII text are kept, and a file that is not
 valid UTF-8 or has mixed line endings is refused and left untouched, never rewritten
