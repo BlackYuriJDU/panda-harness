@@ -306,7 +306,8 @@ panda chat [--model M] [--max-steps N] [--session ID] [--auto] [--private]
   the tools used), and a `context.trim` event records how many messages were removed
   and the SHA-256 of each. Tool results always leave with their assistant message.
 - An unexpected exception in a tool becomes a failed tool result; any other
-  unexpected exception still writes a `turn.end` with status `error`. Tool calls
+  unexpected exception, and any typed error such as a provider failure, still writes a
+  `turn.end` with status `error`. Tool calls
   left without a result by a cancellation or an error are answered with a failed
   result, so the conversation stays valid.
 
