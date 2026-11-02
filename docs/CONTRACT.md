@@ -436,6 +436,14 @@ license is restrictive or unknown, and refuses `status: verified`; `claim_add`
 only accepts evidence/number ids that already exist; `number_add` only accepts
 an evidence id that already exists.
 
+**Process limits.** A command runs in its own process group with stdin closed. The
+timeout, a cancellation of the tool call (Ctrl+C, `--timeout`) and output beyond the
+per-stream cap (4 MB) each stop the whole group, so a child started by the command
+cannot outlive the call; children left behind by a command that exited are stopped
+too. A command stopped for exceeding the cap returns `output_truncated: true`. On
+Windows the process tree is stopped with `taskkill /T`; Job Objects are not used and
+that path is not verified on a Windows host.
+
 ## 8. Policy and approvals
 
 Policy is a JSON rule set (`schema_version: 1`) with ordered rules. The **last
