@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from panda_core.context import ContextAssembler
-from panda_core.errors import PandaError, ProviderError
+from panda_core.errors import PandaError, ProviderError, SessionIntegrityError
 from panda_core.limits import DEFAULT_MAX_STEPS
 from panda_core.policy import PolicyEngine, load_policy_or_default
 from panda_core.provider import (
@@ -161,6 +161,9 @@ class TurnResult:
             "context_ratio": round(self.context_ratio, 4),
             "session_id": self.session_id,
         }
+
+INCOMPLETE_REASONS = frozenset({"length", "max_tokens", "content_filter", "incomplete", "refusal"})
+
 
 def _shrink(value: Any, *, limit: int = LOG_STRING_LIMIT) -> Any:
     if isinstance(value, str):
@@ -377,18 +380,50 @@ class Agent:
             with contextlib.suppress(Exception):
                 self._on_event(AgentEvent(kind=kind, data=data))
 
-    def _log(self, event_type: str, data: dict[str, Any] | None = None) -> None:
+    def _log(
+        self,
+        event_type: str,
+        data: dict[str, Any] | None = None,
+        *,
+        best_effort: bool = False,
+    ) -> None:
+        """Record an event; a ledger that cannot record stops the turn (PROV-001).
+
+        No record, no action: when the write fails the exception propagates before
+        the model's next step or any tool can run. `best_effort` is only for the
+        error paths that are already unwinding, where a second failure must not
+        mask the first.
+        """
+
         if self.session is None:
             return
+        critical = event_type == "tool.call" or event_type.startswith("approval.")
         try:
             if self.session.is_closed():
+                if critical and not best_effort:
+                    raise SessionIntegrityError(
+                        f"cannot record {event_type}: the session is closed",
+                        hint="start a new session",
+                    )
                 return
             self.session.append(event_type, _shrink(data or {}))
+        except SessionIntegrityError:
+            self._ledger_failed = True
+            if best_effort:
+                self._emit("log_error", event_type=event_type)
+                return
+            raise
         except (PandaError, OSError) as exc:
             # A turn without a verifiable ledger cannot claim success.
             self._ledger_failed = True
             self._ledger_error = f"{event_type}: {exc}"
             self._emit("log_error", event_type=event_type)
+            if best_effort:
+                return
+            raise SessionIntegrityError(
+                f"cannot write the session ledger ({event_type}): {exc}",
+                hint="free disk space or run `panda session verify`; no action was taken",
+            ) from exc
 
     async def _approve(self, request: ApprovalRequest) -> bool:
         record = request.to_dict()
@@ -551,29 +586,12 @@ class Agent:
         self.turn_index += 1
         turn = self.turn_index
         self._repairs = {}
-        self._log(
-            "turn.start",
-            {
-                "turn": turn,
-                "model": self.model,
-                "max_steps": self.max_steps,
-                "deadline_seconds": self.deadline_seconds,
-                "active_study": self.active_study,
-            },
-        )
-        if self.private:
-            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-            self._log("message.user", {"sha256": digest, "chars": len(text), "private": True})
-        else:
-            self._log("message.user", {"content": text, "chars": len(text)})
-        self._emit("turn_start", turn=turn, model=self.model)
-        self.messages.append({"role": "user", "content": text})
-
         steps = 0
         tool_calls = 0
         texts: list[str] = []
         usage = Usage()
         status = "completed"
+        finish_reason: str | None = None
         deadline = (
             time.monotonic() + self.deadline_seconds
             if self.deadline_seconds is not None
@@ -581,6 +599,25 @@ class Agent:
         )
         reopens = 0
         try:
+            self._log(
+                "turn.start",
+                {
+                    "turn": turn,
+                    "model": self.model,
+                    "max_steps": self.max_steps,
+                    "deadline_seconds": self.deadline_seconds,
+                    "active_study": self.active_study,
+                },
+            )
+            if self.private:
+                digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                self._log(
+                    "message.user", {"sha256": digest, "chars": len(text), "private": True}
+                )
+            else:
+                self._log("message.user", {"content": text, "chars": len(text)})
+            self._emit("turn_start", turn=turn, model=self.model)
+            self.messages.append({"role": "user", "content": text})
             # Only the local registry brokers MCP servers; a remote Toolset has none.
             ensure_mcp = getattr(self.tools, "ensure_mcp", None)
             if ensure_mcp is not None:
@@ -610,14 +647,21 @@ class Agent:
                 calls: list[Any] = []
                 usage_box: list[Usage] = [Usage()]
                 meta_box: list[dict[str, Any] | None] = [None]
+                finish_box: list[str | None] = [None]
                 if not await self._stream_step(
-                    step_parts, usage_box, calls, meta_box, deadline
+                    step_parts, usage_box, calls, meta_box, deadline, finish_box
                 ):
                     # The step ran out of time: its partial output is discarded
                     # so the history never holds an incomplete turn.
                     status = "deadline"
                     break
                 step_usage = usage_box[0]
+                dropped = 0
+                if finish_box[0] in INCOMPLETE_REASONS:
+                    # Cut off by the provider (AGT-003): tool-call arguments may be
+                    # truncated, so none of them is run or kept in the history.
+                    status, finish_reason = "incomplete", finish_box[0]
+                    dropped, calls = len(calls), []
                 step_text = "".join(step_parts)
                 if step_text:
                     texts.append(step_text)
@@ -645,6 +689,7 @@ class Agent:
                         "content": step_text,
                         "chars": len(step_text),
                         "tool_calls": [call.name for call in calls],
+                        **({"dropped_tool_calls": dropped} if dropped else {}),
                     },
                 )
                 if step_usage.total_tokens or step_usage.prompt_tokens:
@@ -759,15 +804,30 @@ class Agent:
                 if steps >= self.max_steps:
                     status = "max_steps"
         except asyncio.CancelledError:
-            self._log(
-                "turn.end",
-                {"turn": turn, "status": "cancelled", "steps": steps, "tool_calls": tool_calls},
-            )
-            self._emit("turn_end", status="cancelled", steps=steps)
+            self._close_dangling_tool_calls("cancelled")
+            self._end_turn_quietly(turn, "cancelled", steps, tool_calls)
+            raise
+        except SessionIntegrityError as exc:
+            self._close_dangling_tool_calls("ledger_failed")
+            self._end_turn_quietly(turn, "ledger_failed", steps, tool_calls)
+            self._emit("error", code=exc.code, message=exc.message)
             raise
         except PandaError as exc:
-            self._log("error", {"code": exc.code, "message": exc.message})
+            self._close_dangling_tool_calls("error")
+            # Typed errors (provider, policy) keep their documented shape: an
+            # `error` event and no `turn.end`.
+            self._log("error", {"code": exc.code, "message": exc.message}, best_effort=True)
             self._emit("error", code=exc.code, message=exc.message)
+            raise
+        except Exception as exc:
+            # Whatever else escapes still leaves a closed turn in the ledger (AGT-001).
+            self._close_dangling_tool_calls("error")
+            self._log(
+                "error",
+                {"code": "internal_error", "message": f"{type(exc).__name__}: {exc}"},
+                best_effort=True,
+            )
+            self._end_turn_quietly(turn, "error", steps, tool_calls)
             raise
         if self._ledger_failed:
             status = "unverified"
@@ -780,6 +840,7 @@ class Agent:
                 "tool_calls": tool_calls,
                 "usage": usage.to_dict(),
                 "text_chars": sum(len(part) for part in texts),
+                **({"finish_reason": finish_reason} if finish_reason else {}),
             },
         )
         self.last_steps = steps
@@ -802,6 +863,7 @@ class Agent:
         calls: list[Any],
         meta_box: list[dict[str, Any] | None],
         deadline: float | None,
+        finish_box: list[str | None] | None = None,
     ) -> bool:
         """Run one provider call; False when the turn deadline cut it short."""
 
@@ -811,7 +873,9 @@ class Agent:
         tools = self._tool_specs()
         if deadline is None:
             async for event in self.provider.stream(self.messages, tools, **kwargs):
-                self._handle_provider_event(event, step_parts, usage_box, calls, meta_box)
+                self._handle_provider_event(
+                    event, step_parts, usage_box, calls, meta_box, finish_box
+                )
             return True
         kwargs["deadline"] = deadline
         remaining = max(0.0, deadline - time.monotonic())
@@ -819,7 +883,7 @@ class Agent:
             async with asyncio.timeout(remaining) as scope:
                 async for event in self.provider.stream(self.messages, tools, **kwargs):
                     self._handle_provider_event(
-                        event, step_parts, usage_box, calls, meta_box
+                        event, step_parts, usage_box, calls, meta_box, finish_box
                     )
         except TimeoutError:
             if scope.expired():
@@ -834,6 +898,7 @@ class Agent:
         usage_box: list[Usage],
         calls: list[Any],
         meta_box: list[dict[str, Any] | None] | None = None,
+        finish_box: list[str | None] | None = None,
     ) -> None:
         if isinstance(event, TextDelta):
             step_parts.append(event.text)
@@ -852,6 +917,8 @@ class Agent:
             calls.extend(event.tool_calls)
             if meta_box is not None:
                 meta_box[0] = getattr(event, "metadata", None)
+            if finish_box is not None:
+                finish_box[0] = event.finish_reason
 
     async def _execute_tool(self, call: Any) -> ToolResult:
         try:
@@ -863,7 +930,14 @@ class Agent:
                 data={"code": "invalid_input"},
             )
         else:
-            result = await self.tools.call(call.name, arguments)
+            try:
+                result = await self.tools.call(call.name, arguments)
+            except Exception as exc:  # noqa: BLE001 - a handler bug must not strand the history
+                message = f"tool {call.name} failed unexpectedly: {type(exc).__name__}: {exc}"
+                result = ToolResult(
+                    ok=False,
+                    content=json.dumps({"ok": False, "error": message}, ensure_ascii=False),
+                )
         return self._repair(result, call)
 
     def _repair(self, result: ToolResult, call: Any) -> ToolResult:
@@ -909,6 +983,33 @@ class Agent:
             content=json.dumps(structured, ensure_ascii=False),
             data={"code": "invalid_input", "repair": 1},
         )
+
+    def _close_dangling_tool_calls(self, reason: str) -> None:
+        """Answer every tool call that never got a result, so the history stays valid."""
+
+        answered: set[str] = set()
+        for message in reversed(self.messages):
+            if message.get("role") == "tool":
+                answered.add(str(message.get("tool_call_id")))
+            elif message.get("role") == "assistant":
+                for call in message.get("tool_calls") or []:
+                    if call["id"] not in answered:
+                        self.messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call["id"],
+                                "content": json.dumps({"ok": False, "error": reason}),
+                            }
+                        )
+                break
+
+    def _end_turn_quietly(self, turn: int, status: str, steps: int, tool_calls: int) -> None:
+        self._log(
+            "turn.end",
+            {"turn": turn, "status": status, "steps": steps, "tool_calls": tool_calls},
+            best_effort=True,
+        )
+        self._emit("turn_end", status=status, steps=steps)
 
     # ---- conversation control ----
     def set_model(self, model: str) -> None:

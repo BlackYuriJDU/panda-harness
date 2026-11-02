@@ -776,7 +776,9 @@ def test_memory_ledger_is_bounded() -> None:
     ledger.close()
     assert ledger.is_closed()
 
-def test_ledger_failure_marks_the_turn_unverified(workspace, monkeypatch) -> None:
+def test_ledger_failure_stops_the_turn(workspace, monkeypatch) -> None:
+    # No record, no action: a ledger that cannot record raises before the
+    # model's next step instead of finishing the turn as "unverified".
     from panda_core.errors import SessionIntegrityError
 
     agent, session, _ = make_agent(
@@ -787,8 +789,8 @@ def test_ledger_failure_marks_the_turn_unverified(workspace, monkeypatch) -> Non
         raise SessionIntegrityError("probe: anchor mismatch")
 
     monkeypatch.setattr(session, "append", boom)
-    result = asyncio.run(agent.run_turn("hi"))
-    assert result.status == "unverified"
+    with pytest.raises(SessionIntegrityError):
+        asyncio.run(agent.run_turn("hi"))
 
 
 def test_approval_request_keeps_only_a_preview_digest(workspace) -> None:
