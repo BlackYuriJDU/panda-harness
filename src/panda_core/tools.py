@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 import threading
 from collections.abc import Awaitable, Callable, Sequence
@@ -1036,6 +1037,13 @@ class ToolRegistry:
         readable = self.ctx.policy.decide("read", relative).effect == "allow"
         before = ""
         hash_before: str | None = None
+        file_mode = 0o644
+        # Internal fingerprint to notice a change while approval waits; it is
+        # never reported, so it is taken even when the read policy hides the file.
+        fingerprint_before: str | None = None
+        if path.is_file():
+            file_mode = stat.S_IMODE(path.stat().st_mode)
+            fingerprint_before = file_sha256(path)
         if path.is_file() and readable:
             try:
                 raw_before = path.read_bytes()
@@ -1061,9 +1069,15 @@ class ToolRegistry:
         )
         if blocked:
             return blocked
+        current = file_sha256(path) if path.is_file() else None
+        if current != fingerprint_before:
+            return _fail(
+                "write_file",
+                "the file changed while waiting for approval; read it again and retry",
+            )
         changed = (not readable) or before != content
         if changed:
-            atomic_write_text(path, content, mode=0o644)
+            atomic_write_text(path, content, mode=file_mode)
             try:
                 written = _read_exact(path)
             except OSError as exc:
@@ -1110,6 +1124,7 @@ class ToolRegistry:
         if path.stat().st_size > MAX_WRITE_BYTES:
             raise ToolInputError(f"file exceeds {MAX_WRITE_BYTES} bytes")
         raw = path.read_bytes()
+        file_mode = stat.S_IMODE(path.stat().st_mode)
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError:
@@ -1140,7 +1155,12 @@ class ToolRegistry:
         if blocked:
             return blocked
         data = (after.replace("\n", ending) if ending != "\n" else after).encode("utf-8")
-        atomic_write_bytes(path, data, mode=0o644)
+        if not path.is_file() or path.read_bytes() != raw:
+            return _fail(
+                "edit_file",
+                "the file changed while waiting for approval; read it again and retry",
+            )
+        atomic_write_bytes(path, data, mode=file_mode)
         try:
             written = _read_exact(path)  # no newline translation, so CRLF is compared as is
         except OSError as exc:
