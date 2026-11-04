@@ -7,6 +7,7 @@ mod policy;
 mod provider;
 mod provider_shadow;
 mod session;
+mod shell_policy;
 mod shadow_tools;
 mod tools;
 

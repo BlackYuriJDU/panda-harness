@@ -197,23 +197,6 @@
         "actions": [
           "shell"
         ],
-        "effect": "allow",
-        "id": "shell-readonly",
-        "reason": "",
-        "resources": [
-          "git status*",
-          "git diff*",
-          "git log*",
-          "git show*",
-          "git branch*",
-          "panda validate*"
-        ],
-        "risk": "low"
-      },
-      {
-        "actions": [
-          "shell"
-        ],
         "effect": "ask",
         "id": "shell-push",
         "reason": "",
