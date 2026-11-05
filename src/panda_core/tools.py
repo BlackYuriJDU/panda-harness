@@ -32,6 +32,7 @@ from panda_core.mcp_client import StdioMCPClient
 from panda_core.policy import Decision, PolicyEngine
 from panda_core.process import run_command, scrubbed_env
 from panda_core.provider import status_snapshot
+from panda_core.redact import REDACTED, redact_text
 from panda_core.registry import find_study, load_registry, load_study_card, parse_frontmatter
 from panda_core.safe_read import ensure_plain_path
 from panda_core.session import SessionLog
@@ -304,6 +305,12 @@ async def _ask(
     if not approved:
         return _blocked(tool, decision, "approval denied by the operator")
     return None
+
+
+_MARKER_MESSAGE = (
+    "the text contains the `[redacted]` marker that Panda puts where a secret is; writing "
+    "it would replace the real value. Leave secret lines untouched or ask the user"
+)
 
 
 def _is_git(argv: Sequence[str]) -> bool:
@@ -1107,12 +1114,23 @@ class ToolRegistry:
             before = raw_before.decode("utf-8", errors="replace")
             # Hash only what the read policy lets the agent see.
             hash_before = hashlib.sha256(raw_before).hexdigest()
-        if path.is_file() and not readable:
-            preview = (
-                f"{relative}: existing content withheld by read policy\n"
-                + _diff_preview(relative, "", content)
-            )
+        if not readable:
+            if REDACTED in content:
+                return _fail("write_file", _MARKER_MESSAGE)
+            if path.is_file():
+                # N-01: the read policy denies this file, so its current content must
+                # not reach the approval card, the ledger or the model through a diff.
+                preview = (
+                    f"{relative}: existing content withheld by read policy\n"
+                    + _diff_preview(relative, "", content)
+                )
+            else:
+                preview = _diff_preview(relative, "", content)
         else:
+            if REDACTED in content and redact_text(before) != before:
+                # N-02: the model saw `[redacted]` where a secret is; writing the
+                # marker back would destroy the real value.
+                return _fail("write_file", _MARKER_MESSAGE)
             preview = _diff_preview(relative, before, content)
         _, blocked = await _authorize(
             self.ctx,
@@ -1173,8 +1191,11 @@ class ToolRegistry:
             return _blocked("edit_file", decision, "policy denies this action")
         read_decision = self.ctx.policy.decide("read", relative)
         if read_decision.effect != "allow":
+            # N-01: editing needs the content in a diff; a read-denied file stays unread.
             return _blocked(
-                "edit_file", read_decision, "cannot edit a file the read policy refuses"
+                "edit_file",
+                read_decision,
+                f"{relative} is protected by the read policy; ask the user to edit it",
             )
         if path.stat().st_size > MAX_WRITE_BYTES:
             raise ToolInputError(f"file exceeds {MAX_WRITE_BYTES} bytes")
@@ -1197,6 +1218,8 @@ class ToolRegistry:
             raise ToolInputError(
                 f"old_string appears {count} times; provide more context or set replace_all"
             )
+        if REDACTED in new and redact_text(before) != before:
+            return _fail("edit_file", _MARKER_MESSAGE)
         after = before.replace(old, new) if replace_all else before.replace(old, new, 1)
         preview = _diff_preview(relative, before, after)
         _, blocked = await _authorize(
