@@ -532,7 +532,11 @@ class Agent:
             who = self._decided_by()
         else:
             who = "human"
-        self.tools.ctx.decided_by = who  # the blocked result explains a denial by who (R2-412)
+        # The blocked result explains a denial by who (R2-412). A headless toolset
+        # without a registry context has no blocked result to explain.
+        ctx = getattr(self.tools, "ctx", None)
+        if ctx is not None:
+            ctx.decided_by = who
         # Who consented is provenance: --auto and a person must not look the same (R2-405).
         self._log(
             "approval.decision",

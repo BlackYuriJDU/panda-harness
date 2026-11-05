@@ -273,72 +273,6 @@
       },
       {
         "actions": [
-          "git"
-        ],
-        "effect": "ask",
-        "id": "git-default-ask",
-        "reason": "",
-        "resources": [
-          "*"
-        ],
-        "risk": "medium"
-      },
-      {
-        "actions": [
-          "git"
-        ],
-        "effect": "allow",
-        "id": "git-readonly",
-        "reason": "",
-        "resources": [
-          "status*",
-          "diff*",
-          "log*",
-          "show*",
-          "branch*"
-        ],
-        "risk": "low"
-      },
-      {
-        "actions": [
-          "git"
-        ],
-        "effect": "ask",
-        "id": "git-push",
-        "reason": "",
-        "resources": [
-          "push*"
-        ],
-        "risk": "high"
-      },
-      {
-        "actions": [
-          "git"
-        ],
-        "effect": "hard_deny",
-        "id": "git-force-push",
-        "reason": "history rewrite",
-        "resources": [
-          "push*--force*",
-          "push*-f*",
-          "push*--mirror*"
-        ],
-        "risk": "critical"
-      },
-      {
-        "actions": [
-          "release"
-        ],
-        "effect": "allow",
-        "id": "release-build",
-        "reason": "",
-        "resources": [
-          "build*"
-        ],
-        "risk": "low"
-      },
-      {
-        "actions": [
           "release"
         ],
         "effect": "hard_deny",
@@ -346,18 +280,6 @@
         "reason": "v0.1 never publishes; use the release workflow with human approval",
         "resources": [
           "publish*"
-        ],
-        "risk": "critical"
-      },
-      {
-        "actions": [
-          "spend"
-        ],
-        "effect": "ask",
-        "id": "spend-default-ask",
-        "reason": "",
-        "resources": [
-          "*"
         ],
         "risk": "critical"
       },

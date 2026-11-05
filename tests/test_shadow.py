@@ -42,7 +42,11 @@ def test_policy_shadow_corpus_is_deterministic(tmp_path: Path) -> None:
     assert rows[("write", "corpus/studies/a.md")]["allowed"] is True
     assert rows[("write", "README.md")]["effect"] == "deny"
     assert rows[("write", "corpus/releases/v1.json")]["effect"] == "ask"
-    assert rows[("git", "push -f")]["effect"] == "hard_deny"
+    # DEAD-001: the `git` and `spend` rule families are retired; git is decided on
+    # the shell command, and these planned actions fall to the default.
+    assert rows[("git", "push -f")]["effect"] == "ask"
+    assert rows[("git", "push -f")]["rule_id"] is None
+    assert rows[("spend", "10")]["rule_id"] is None
     assert rows[("release", "publish")]["effect"] == "hard_deny"
     assert rows[("tool", "panda_validate")]["allowed"] is True
     assert rows[("shell", "git status")]["rule_id"] == "shell-git-readonly"
