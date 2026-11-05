@@ -134,6 +134,17 @@ class AgentHooks:
     max_finish_reopens: int = 3
 
 
+LAST_STEP_NOTE = (
+    "[harness note] This is the last step of the turn that can run tools. Finish the "
+    "current action if you can; you will then be asked for a summary."
+)
+SUMMARY_NOTE = (
+    "[harness note] The step budget for this turn is used up and no tool calls will be "
+    "run. Reply with a short summary: what you did, what is left, and anything the user "
+    "must check or approve."
+)
+
+
 @dataclass(frozen=True)
 class AgentEvent:
     kind: str
@@ -745,6 +756,68 @@ class Agent:
                 hint="wait for the turn to finish or cancel it first",
             )
 
+    def _fit_context(self, step: int) -> None:
+        """Fit the history to the window before a model call."""
+
+        if self.context is not None:
+            # The window can change after construction (model switch).
+            self.context.context_window = max(1, self.context_window)
+            report = self.context.assemble(self.messages, step=step)
+            if report.trimmed or report.masked:
+                # Edited history invalidates signed thinking blocks.
+                self._drop_thinking()
+        else:
+            self._trim()
+
+    async def _summary_reply(
+        self, turn: int, step: int, deadline: float | None
+    ) -> tuple[str, Usage]:
+        """One reply after the step budget, whose tool calls are never run (R2-414).
+
+        It is not a step: the budget counted the steps that could act. The model is
+        told no tool will run; any call it makes anyway is dropped, not answered. A
+        turn whose deadline has passed gets no summary.
+        """
+
+        if deadline is not None and time.monotonic() >= deadline:
+            return "", Usage()
+        self._harness_note(turn, "summary", SUMMARY_NOTE)
+        self._fit_context(step + 1)
+        parts: list[str] = []
+        calls: list[Any] = []
+        usage_box: list[Usage] = [Usage()]
+        meta_box: list[dict[str, Any] | None] = [None]
+        finish_box: list[str | None] = [None]
+        if not await self._stream_step(parts, usage_box, calls, meta_box, deadline, finish_box):
+            return "", Usage()
+        text = "".join(parts)
+        assistant: dict[str, Any] = {"role": "assistant", "content": text or None}
+        if meta_box[0]:
+            assistant["provider_meta"] = meta_box[0]
+        self.messages.append(assistant)
+        self.usage_total = _usage_sum(self.usage_total, usage_box[0])
+        self._log(
+            "message.assistant",
+            {
+                **(
+                    {"sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "private": True}
+                    if self.private
+                    else {"content": text}
+                ),
+                "chars": len(text),
+                "tool_calls": [],
+                "summary": True,
+                **({"dropped_tool_calls": len(calls)} if calls else {}),
+            },
+        )
+        return text, usage_box[0]
+
+    def _harness_note(self, turn: int, kind: str, content: str) -> None:
+        """A fixed English note from the harness, sent as a user message (R2-414)."""
+
+        self.messages.append({"role": "user", "content": content})
+        self._log("harness.note", {"turn": turn, "kind": kind})
+
     async def run_turn(self, user_message: str) -> TurnResult:
         self._turn_active = True
         try:
@@ -806,19 +879,15 @@ class Agent:
                     status = "unverified"
                     break
                 steps += 1
+                # R2-414: the model is told before its last step, and a turn that runs
+                # out of steps gets one more reply with no tools (below) to summarize.
+                if self.max_steps >= 2 and steps == self.max_steps:
+                    self._harness_note(turn, "last_step", LAST_STEP_NOTE)
                 if self.hooks.before_model is not None:
                     self._append_hook_message(
                         "before_model", await self.hooks.before_model(self)
                     )
-                if self.context is not None:
-                    # The window can change after construction (model switch).
-                    self.context.context_window = max(1, self.context_window)
-                    report = self.context.assemble(self.messages, step=steps)
-                    if report.trimmed or report.masked:
-                        # Edited history invalidates signed thinking blocks.
-                        self._drop_thinking()
-                else:
-                    self._trim()
+                self._fit_context(steps)
                 step_parts: list[str] = []
                 calls: list[Any] = []
                 usage_box: list[Usage] = [Usage()]
@@ -999,6 +1068,11 @@ class Agent:
                     break
                 if steps >= self.max_steps:
                     status = "max_steps"
+            if status == "max_steps":
+                summary, summary_usage = await self._summary_reply(turn, steps, deadline)
+                usage = _usage_sum(usage, summary_usage)
+                if summary:
+                    texts.append(summary)
         except asyncio.CancelledError:
             self._close_dangling_tool_calls("cancelled")
             self._end_turn_quietly(turn, "cancelled", steps, tool_calls)
