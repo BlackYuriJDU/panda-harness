@@ -1,6 +1,6 @@
 # Panda Harness — documento completo de passagem
 
-> **Versão deste documento:** 2026-10-30
+> **Versão deste documento:** 2026-10-30; revisado em 2026-11-19
 > **Versão do projeto:** `0.2.0a4` (tag `v0.2.0a4`, commit `231e48f`)
 > **Repositório:** <https://github.com/BlackYuriJDU/panda-harness> (público)
 > **Licença:** MIT
@@ -858,15 +858,16 @@ Regras de ouro para mexer:
 Esta seção é sobre **onde o Panda é desenvolvido**, não sobre o runtime do
 Panda. O Panda não depende de nada disso para rodar.
 
-### 18.1 OpenCode V2 e framework v9
+### 18.1 OpenCode V2 e framework v9.3
 
 | Item | Valor |
 |---|---|
 | Harness do operador | OpenCode V2 |
-| Framework | Vertexion Agent System / FCC **v9** |
-| Agentes do framework | **14** (Friday + 6 leads + 2 especialistas + 5 verificadores) |
-| Entrada única | `friday` (agente padrão) |
-| Steps | leads/verificadores 80; especialistas (`lito`, `van-gogh`) 120 |
+| Framework | Vertexion Agent System / FCC **v9.3** |
+| Agentes do framework | **16** (Friday + 5 leads + 2 especialistas + 6 verificadores + scenario-forge + wall-e) |
+| Entrada padrão | `friday` |
+| Primary autônomo solo | `wall-e` |
+| Steps | leads/verificadores 80; especialistas (`lito`, `scenario-forge`, `van-gogh`) 120; `wall-e` 500 |
 | Fonte de verdade | `~/.agents/` |
 | Executável | `~/.config/opencode/agents/` (gerado, não editar à mão) |
 | Governança | `~/.config/opencode/opencode.jsonc` |
@@ -878,19 +879,22 @@ Panda. O Panda não depende de nada disso para rodar.
 | Estado | `~/.agents/STATE.md` |
 | Capacidades | `~/.agents/CAPABILITIES.md` (gerado; não editar) |
 
-Os 14 agentes do framework:
+Os 16 agentes do framework:
 
 - **Orquestração:** `friday`.
-- **Leads:** `design-lead`, `dev-lead`, `financas-lead`, `juridico-lead`,
-  `marketing-lead`, `operacoes-lead`.
+- **Autônomo solo:** `wall-e`.
+- **Leads:** `dev-lead`, `financas-lead`, `juridico-lead`, `marketing-lead`,
+  `operacoes-lead`.
 - **Especialistas:** `lito` (biologia/evidência), `van-gogh` (vídeo/motion).
 - **Verificadores:** `control-approval-preparer`, `control-auditor`,
-  `control-evaluator`, `control-evidence-ledger`, `loop-verifier`.
+  `control-evaluator`, `control-evidence-ledger`, `loop-verifier`,
+  `prompt-evaluator`.
+- **Cenários:** `scenario-forge`.
 
-O `CAPABILITIES.md` lista **25 agentes carregados** porque conta também os
+O `CAPABILITIES.md` lista **27 agentes carregados** porque conta também os
 built-ins do OpenCode (`build`, `plan`, `compaction`, `summary`, `title`,
-`explore`, `general`) e os auxiliares de memória
-(`opencode-memory-*`). O framework v9 propriamente dito são 14.
+`explore`, `general`) e os auxiliares de memória (`opencode-memory-*`). O
+framework v9.3 propriamente dito são 16.
 
 ### 18.2 Regras do framework que importam para o Panda
 
@@ -1016,6 +1020,8 @@ panda --plain        # REPL, sem TUI
 git add <caminhos>
 git commit -m "chore(release): 0.2.0aN"
 git push origin main
+# espere o CI do commit ficar verde antes de taguear
+gh run list --workflow ci.yml --limit 3
 git tag -a v0.2.0aN -m "Panda Harness 0.2.0aN"
 git push origin v0.2.0aN
 gh release view v0.2.0aN --json isDraft,assets

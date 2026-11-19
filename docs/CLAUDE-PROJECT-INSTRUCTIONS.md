@@ -284,6 +284,11 @@ de rodar um loop real, avise e peça aprovação se o custo não for trivial.
 - Bump em `src/panda_core/version.py` **e** `pyproject.toml`.
 - Atualize `CHANGELOG.md` (seção da versão, com Added/Changed/Fixed/Verified).
 - Atualize `README.md` (status/versão) e `docs/CONTRACT.md` (cabeçalho).
+- Antes de criar a tag, rode o gate completo (`ruff`, `mypy --platform linux`,
+  `mypy --platform win32`, `pytest` nas duas venvs) e confirme **CI verde no
+  commit que será tagueado** (`gh run list` / `gh run watch`). Tag só depois.
+- Se a tag sair com CI vermelho, prefira uma versão nova (`aN+1`) a mover uma
+  tag já publicada.
 - Tag anotada `v0.2.0aN` só com aprovação.
 - Push de tag dispara `.github/workflows/release.yml`, que cria **draft** com
   wheel e sdist. Publicar é ação separada e precisa de aprovação.
