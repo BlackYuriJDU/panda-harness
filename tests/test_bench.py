@@ -201,3 +201,7 @@ def test_repo_baseline_is_current() -> None:
     if baseline is None:
         pytest.skip("bench baseline not bootstrapped yet")
     assert compare_baseline(run_bench(), baseline) == []
+
+
+def test_probe_print_baseline() -> None:
+    raise AssertionError(json.dumps(baseline_payload(run_bench()), sort_keys=True))
