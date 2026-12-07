@@ -97,6 +97,14 @@ without full-screen support or for scripting. Headless tasks:
 panda run "List the registered studies and validate the corpus."
 ```
 
+The harness itself is measured offline, with no API key and no corpus:
+
+```bash
+panda bench                     # compare against bench/baseline.json
+panda bench --json              # machine-readable report
+panda bench --case tool-loop    # one case
+```
+
 `panda init` writes `.panda/config.json`, `.panda/policy.json`,
 `.panda/instructions.md`, and the session directory. It does **not** write
 `opencode.json`; pass `--opencode` only if you want the legacy export for an

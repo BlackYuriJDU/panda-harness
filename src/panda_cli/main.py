@@ -857,6 +857,80 @@ def _status(root: Path | None, *, json_output: bool) -> None:
     render.status_panel(info, last_summary)
 
 
+@app.command("bench")
+@handle
+def bench_command(
+    json_output: bool = typer.Option(False, "--json", help="Emit a JSON report."),
+    baseline: Path = typer.Option(
+        Path("bench/baseline.json"),
+        "--baseline",
+        help="Baseline file to compare against.",
+    ),
+    update_baseline: bool = typer.Option(
+        False, "--update-baseline", help="Rewrite the baseline from this run."
+    ),
+    tolerance: float = typer.Option(
+        0.0, "--tolerance", min=0.0, max=100.0, help="Allowed regression, in percent."
+    ),
+    case: str | None = typer.Option(None, "--case", help="Run one case by name."),
+) -> None:
+    import json
+
+    from panda_core.bench import (
+        BUILTIN_CASES,
+        Regression,
+        baseline_payload,
+        compare_baseline,
+        load_baseline,
+        run_bench,
+    )
+
+    selected = BUILTIN_CASES
+    if case is not None:
+        selected = tuple(item for item in BUILTIN_CASES if item.name == case)
+        if not selected:
+            names = ", ".join(item.name for item in BUILTIN_CASES)
+            raise UsageError(f"unknown bench case: {case}", hint=f"available: {names}")
+    results = run_bench(selected)
+    stored = load_baseline(baseline)
+    if update_baseline:
+        baseline.parent.mkdir(parents=True, exist_ok=True)
+        baseline.write_text(
+            json.dumps(baseline_payload(results), ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        stored = load_baseline(baseline)
+    regressions: list[Regression] = []
+    if not update_baseline and stored is not None:
+        regressions = compare_baseline(results, stored, tolerance)
+    payload = {
+        "ok": not regressions,
+        "baseline": str(baseline),
+        "baseline_exists": stored is not None,
+        "tolerance_pct": tolerance,
+        "cases": [item.to_dict() for item in results],
+        "regressions": [item.to_dict() for item in regressions],
+    }
+    if json_output:
+        render.print_json(payload)
+    else:
+        for item in results:
+            typer.echo(
+                f"{item.case:<14} {item.status:<10} steps={item.steps} "
+                f"tools={item.tool_calls} prompt={item.prompt_tokens} "
+                f"cache_read={item.cache_read_tokens} trims={item.trim_events} "
+                f"{item.duration_ms}ms"
+            )
+        if stored is None:
+            typer.echo(f"no baseline at {baseline}; --update-baseline writes one")
+        for item in regressions:
+            typer.echo(f"regression: {item.case} {item.metric} {item.baseline} -> {item.current}")
+        typer.echo("ok" if not regressions else "regressions found")
+    if regressions:
+        raise typer.Exit(code=1)
+
+
 @app.command("version")
 def version_command() -> None:
     typer.echo(f"panda {__version__}")
