@@ -302,18 +302,34 @@ class Agent:
 
     def _trim(self) -> None:
         budget = self._context_budget_chars()
+        # The first user message is the goal and the last one is the current
+        # request: pin both so trimming can never drop them.
+        goal = next(
+            (message for message in self.messages if message.get("role") == "user"),
+            None,
+        )
+        latest = next(
+            (message for message in reversed(self.messages) if message.get("role") == "user"),
+            None,
+        )
         dropped = 0
         while len(self.messages) > 2 and _messages_chars(self.messages) > budget:
-            head = self.messages[1]
-            self.messages.pop(1)
+            index = 1
+            while index < len(self.messages) and (
+                self.messages[index] is goal or self.messages[index] is latest
+            ):
+                index += 1
+            if index >= len(self.messages):
+                break
+            head = self.messages.pop(index)
             dropped += 1
             if head.get("role") == "assistant" and head.get("tool_calls"):
                 # Keep tool results paired with their assistant message.
-                while len(self.messages) > 1 and self.messages[1].get("role") == "tool":
-                    self.messages.pop(1)
+                while index < len(self.messages) and self.messages[index].get("role") == "tool":
+                    self.messages.pop(index)
                     dropped += 1
-            while len(self.messages) > 1 and self.messages[1].get("role") == "tool":
-                self.messages.pop(1)
+            while index < len(self.messages) and self.messages[index].get("role") == "tool":
+                self.messages.pop(index)
                 dropped += 1
         if dropped:
             self._log(
