@@ -14,6 +14,8 @@ from panda_core.tools import (
     ToolRegistry,
     _cap,
     _scrubbed_env,
+    _sha256_file,
+    _sha256_text,
 )
 
 
@@ -35,6 +37,16 @@ def test_cap_points_to_narrower_requests() -> None:
     assert "truncated 40 chars" in capped
     assert "start_line/max_lines" in capped
     assert _cap("short", 10) == "short"
+
+
+def test_repo_map_returns_ranked_symbols(workspace) -> None:
+    (workspace.root / "corpus" / "helper.py").write_text(
+        "def unique_helper():\n    pass\n", encoding="utf-8"
+    )
+    registry, _ = make_registry(workspace)
+    result = call(registry, "repo_map", query="unique_helper")
+    assert result.ok, result.content
+    assert result.data["entries"][0]["path"] == "corpus/helper.py"
 
 
 def call(registry: ToolRegistry, name: str, **arguments):
@@ -332,3 +344,184 @@ def test_write_and_edit_never_read_a_denied_file(workspace) -> None:
     assert write.blocked and edit.blocked
     assert seen == []
     assert secret.read_text(encoding="utf-8").endswith("hunter2\n")
+
+# ---- evidence/claim/number write tools (P-14) ----
+
+def test_evidence_add_round_trips_and_hashes_the_quote(workspace) -> None:
+    registry, _ = make_registry(workspace)
+    quote = "TP53 was mutated in 12 of 40 samples."
+    added = call(
+        registry,
+        "evidence_add",
+        study_id="gse160208",
+        source_url="https://example.org/paper",
+        quote=quote,
+        status="supported",
+    )
+    assert added.ok, added.content
+    record = added.data["evidence"]
+    assert record["sha256"] == _sha256_text(quote)
+    assert record["hash_of"] == "quote"
+    assert record["quote"] == quote
+    assert added.data["quote_withheld"] is False
+    listed = call(registry, "evidence_list")
+    assert any(
+        item["evidence_id"] == record["evidence_id"] for item in listed.data["evidence"]
+    )
+
+
+def test_evidence_add_hashes_the_source_file_and_checks_the_lines(workspace) -> None:
+    source = workspace.root / "corpus" / "source.txt"
+    source.write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+    registry, _ = make_registry(workspace)
+    added = call(
+        registry,
+        "evidence_add",
+        study_id="gse160208",
+        source_url="https://example.org/source",
+        source_path="corpus/source.txt",
+        lines="2-3",
+    )
+    assert added.ok, added.content
+    record = added.data["evidence"]
+    assert record["hash_of"] == "source_file"
+    assert record["sha256"] == _sha256_file(source)
+    assert record["quote"] == "beta\ngamma"
+    mismatch = call(
+        registry,
+        "evidence_add",
+        study_id="gse160208",
+        source_url="https://example.org/source",
+        source_path="corpus/source.txt",
+        lines="1-1",
+        quote="gamma",
+    )
+    assert not mismatch.ok
+    assert "not found in the cited lines" in mismatch.data["error"]
+
+
+def test_evidence_add_withholds_the_quote_for_restrictive_license(workspace) -> None:
+    registry, _ = make_registry(workspace)
+    added = call(
+        registry,
+        "evidence_add",
+        study_id="caso-referencia",
+        source_url="https://example.org/restricted",
+        quote="Licensed material",
+    )
+    assert added.ok, added.content
+    assert added.data["quote_withheld"] is True
+    assert added.data["evidence"]["quote"] == ""
+    assert added.data["evidence"]["quote_withheld"] is True
+    assert "withheld" in added.data["notice"]
+
+
+def test_evidence_add_refuses_verified_status_and_duplicates(workspace) -> None:
+    registry, _ = make_registry(workspace)
+    refused = call(
+        registry,
+        "evidence_add",
+        study_id="gse160208",
+        source_url="https://example.org/x",
+        quote="q",
+        status="verified",
+    )
+    assert not refused.ok
+    assert "verified" in refused.data["error"]
+    first = call(
+        registry,
+        "evidence_add",
+        study_id="gse160208",
+        source_url="https://example.org/x",
+        quote="q",
+        evidence_id="ev_manual",
+    )
+    assert first.ok, first.content
+    duplicate = call(
+        registry,
+        "evidence_add",
+        study_id="gse160208",
+        source_url="https://example.org/y",
+        quote="other",
+        evidence_id="ev_manual",
+    )
+    assert not duplicate.ok
+    assert "already exists" in duplicate.data["error"]
+
+
+def test_evidence_add_refuses_source_outside_the_workspace(workspace) -> None:
+    registry, _ = make_registry(workspace)
+    result = call(
+        registry,
+        "evidence_add",
+        study_id="gse160208",
+        source_url="https://example.org/x",
+        source_path="../outside.txt",
+    )
+    assert not result.ok
+
+
+def test_claim_add_links_existing_evidence(workspace) -> None:
+    registry, _ = make_registry(workspace)
+    evidence = call(
+        registry,
+        "evidence_add",
+        study_id="gse160208",
+        source_url="https://example.org/x",
+        quote="q",
+    )
+    evidence_id = evidence.data["evidence"]["evidence_id"]
+    claim = call(
+        registry,
+        "claim_add",
+        claim_id="claim-tp53",
+        study_id="gse160208",
+        text="TP53 is recurrently mutated.",
+        evidence_ids=[evidence_id],
+    )
+    assert claim.ok, claim.content
+    listed = call(registry, "claim_list")
+    assert any(item["claim_id"] == "claim-tp53" for item in listed.data["claims"])
+    shown = call(registry, "claim_show", claim_id="claim-tp53")
+    assert shown.data["claim"]["status"] == "unverified"
+    unknown = call(
+        registry,
+        "claim_add",
+        claim_id="claim-unknown",
+        study_id="gse160208",
+        text="x",
+        evidence_ids=["ev_missing"],
+    )
+    assert not unknown.ok
+    assert "unknown evidence ids" in unknown.data["error"]
+
+
+def test_number_add_requires_a_real_evidence_link(workspace) -> None:
+    registry, _ = make_registry(workspace)
+    orphan = call(
+        registry,
+        "number_add",
+        number_id="n_orphan",
+        value=12,
+        evidence_id="ev_missing",
+    )
+    assert not orphan.ok
+    evidence = call(
+        registry,
+        "evidence_add",
+        study_id="gse160208",
+        source_url="https://example.org/x",
+        quote="q",
+    )
+    evidence_id = evidence.data["evidence"]["evidence_id"]
+    added = call(
+        registry,
+        "number_add",
+        number_id="n_12",
+        value=12,
+        unit="samples",
+        evidence_id=evidence_id,
+    )
+    assert added.ok, added.content
+    listed = call(registry, "number_list")
+    assert any(item["number_id"] == "n_12" for item in listed.data["numbers"])
