@@ -302,15 +302,22 @@ class Agent:
 
     def _trim(self) -> None:
         budget = self._context_budget_chars()
-        # The first user message is the goal: pin it so trimming never drops it.
+        # The first user message is the goal and the last one is the current
+        # request: pin both so trimming can never drop them.
         goal = next(
             (message for message in self.messages if message.get("role") == "user"),
+            None,
+        )
+        latest = next(
+            (message for message in reversed(self.messages) if message.get("role") == "user"),
             None,
         )
         dropped = 0
         while len(self.messages) > 2 and _messages_chars(self.messages) > budget:
             index = 1
-            if goal is not None and self.messages[index] is goal:
+            while index < len(self.messages) and (
+                self.messages[index] is goal or self.messages[index] is latest
+            ):
                 index += 1
             if index >= len(self.messages):
                 break
