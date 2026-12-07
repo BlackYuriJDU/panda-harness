@@ -16,10 +16,12 @@ import os
 import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from panda_core.atomic import atomic_write_text
+from panda_core.context_map import suggest
 from panda_core.errors import PandaError
 from panda_core.mcp_client import StdioMCPClient
 from panda_core.policy import Decision, PolicyEngine
@@ -365,6 +367,89 @@ def _numbers_records(path: Path) -> list[dict[str, Any]]:
     raise ToolInputError(f"{path.name} must contain a list or object of numbers")
 
 
+EVIDENCE_STATUSES = ("supported", "plausible", "contested", "unsupported", "unverified")
+OPEN_LICENSE_MARKERS = (
+    "mit",
+    "apache",
+    "bsd",
+    "isc",
+    "mpl",
+    "mozilla",
+    "gpl",
+    "lgpl",
+    "agpl",
+    "cc0",
+    "cc-by",
+    "creative commons",
+    "unlicense",
+    "public domain",
+    "public",
+    "públic",
+    "artistic",
+)
+MAX_QUOTE_CHARS = 8_000
+_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _utc_now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def _evidence_status(value: Any) -> str:
+    status = str(value or "unverified").strip().lower()
+    if status == "verified":
+        raise ToolInputError(
+            "status 'verified' is reserved: the agent cannot verify evidence; "
+            "use supported/plausible/contested/unsupported/unverified"
+        )
+    if status not in EVIDENCE_STATUSES:
+        raise ToolInputError(f"invalid evidence status: {status!r}")
+    return status
+
+
+def _open_license(license_text: str) -> bool:
+    lowered = license_text.strip().lower()
+    return any(marker in lowered for marker in OPEN_LICENSE_MARKERS)
+
+
+def _check_id(value: str, field_name: str) -> str:
+    if not value or not _ID_PATTERN.fullmatch(value) or value in {".", ".."}:
+        raise ToolInputError(f"{field_name} must be a slug (letters, digits, ._-): {value!r}")
+    return value
+
+
+def _parse_line_range(value: str) -> tuple[int, int]:
+    match = re.fullmatch(r"\s*(\d+)\s*(?:-\s*(\d+))?\s*", value)
+    if not match:
+        raise ToolInputError(f"lines must look like '12' or '12-34': {value!r}")
+    start = int(match.group(1))
+    end = int(match.group(2) or start)
+    if start < 1 or end < start:
+        raise ToolInputError(f"invalid line range: {value!r}")
+    return start, end
+
+
+def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+    with path.open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write(line)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
 def _iter_files(root: Path, pattern: str, limit: int) -> list[Path]:
     if Path(pattern).is_absolute() or ".." in Path(pattern).parts:
         raise ToolInputError("pattern must be relative and stay inside the workspace")
@@ -390,6 +475,7 @@ class ToolRegistry:
             "read_file": self._read_file,
             "list_files": self._list_files,
             "grep": self._grep,
+            "repo_map": self._repo_map,
             "study_list": self._study_list,
             "study_show": self._study_show,
             "validate": self._validate,
@@ -400,10 +486,13 @@ class ToolRegistry:
             "run_shell": self._run_shell,
             "evidence_list": self._evidence_list,
             "evidence_show": self._evidence_show,
+            "evidence_add": self._evidence_add,
             "claim_list": self._claim_list,
             "claim_show": self._claim_show,
+            "claim_add": self._claim_add,
             "number_list": self._number_list,
             "number_show": self._number_show,
+            "number_add": self._number_add,
         }
         self._specs: dict[str, ToolSpec] = {spec.name: spec for spec in self._build_specs()}
         self._mcp_started = False
@@ -718,6 +807,27 @@ class ToolRegistry:
                 "count": len(matches),
                 "matches": matches,
                 "truncated": truncated,
+            },
+        )
+
+    async def _repo_map(self, args: dict[str, Any]) -> ToolResult:
+        query = _string_arg(args, "query", default="") or ""
+        limit = _int_arg(args, "limit", default=20, minimum=1, maximum=200)
+        decision, blocked = await _authorize(
+            self.ctx, tool="repo_map", action="read", resource="."
+        )
+        if blocked:
+            return blocked
+        entries = await asyncio.to_thread(
+            lambda: suggest(self.ctx.workspace.root, query, limit=limit)
+        )
+        return _ok(
+            "repo_map",
+            {
+                "query": query,
+                "count": len(entries),
+                "entries": entries,
+                "rule": decision.rule_id if decision else None,
             },
         )
 
@@ -1130,6 +1240,272 @@ class ToolRegistry:
             if _record_id(record, ("number_id", "id", "number")) == number_id:
                 return _ok("number_show", {"path": relative, "number": record})
         raise ToolInputError(f"number not found: {number_id}")
+
+    # ---- evidence/claim/number write tools ----
+    async def _evidence_add(self, args: dict[str, Any]) -> ToolResult:
+        study_id = _string_arg(args, "study_id")
+        if not study_id:
+            raise ToolInputError("study_id must not be empty")
+        source_url = _string_arg(args, "source_url")
+        if not source_url:
+            raise ToolInputError("source_url must not be empty")
+        quote = _string_arg(args, "quote", default="") or ""
+        source_path_value = _string_arg(args, "source_path", default="") or ""
+        lines_value = _string_arg(args, "lines", default="") or ""
+        status = _evidence_status(args.get("status"))
+        if len(quote) > MAX_QUOTE_CHARS:
+            raise ToolInputError(f"quote exceeds {MAX_QUOTE_CHARS} chars; quote a shorter passage")
+        study = find_study(self.ctx.workspace.root, study_id)
+        license_text = (study.license or "").strip() or "unknown"
+        if source_path_value:
+            source, source_relative = resolve_inside(self.ctx.workspace.root, source_path_value)
+            if not source.is_file():
+                raise ToolInputError(f"source_path is not a file: {source_relative}")
+            source_hash = await asyncio.to_thread(_sha256_file, source)
+            if lines_value:
+                start, end = _parse_line_range(lines_value)
+                text_lines = source.read_text(encoding="utf-8", errors="replace").splitlines()
+                if end > len(text_lines):
+                    raise ToolInputError(
+                        f"line range {start}-{end} exceeds {source_relative} "
+                        f"({len(text_lines)} lines)"
+                    )
+                excerpt = "\n".join(text_lines[start - 1 : end])
+                if quote and quote not in excerpt:
+                    raise ToolInputError("quote was not found in the cited lines")
+                if not quote:
+                    quote = excerpt
+                    if len(quote) > MAX_QUOTE_CHARS:
+                        raise ToolInputError(
+                            f"cited lines exceed {MAX_QUOTE_CHARS} chars; narrow the range"
+                        )
+            hash_of = "source_file"
+        else:
+            if lines_value:
+                raise ToolInputError("lines requires source_path")
+            if not quote:
+                raise ToolInputError("provide source_path or quote")
+            source_hash = _sha256_text(quote)
+            hash_of = "quote"
+        withheld = not _open_license(license_text)
+        retrieved_at = args.get("retrieved_at")
+        if retrieved_at in (None, ""):
+            retrieved_at = _utc_now()
+        elif not isinstance(retrieved_at, str):
+            raise ToolInputError("retrieved_at must be an ISO-8601 string")
+        else:
+            try:
+                datetime.fromisoformat(retrieved_at.replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise ToolInputError("retrieved_at must be ISO-8601") from exc
+        evidence_id = _check_id(
+            _string_arg(args, "evidence_id", default="") or f"ev_{source_hash[:12]}",
+            "evidence_id",
+        )
+        record: dict[str, Any] = {
+            "evidence_id": evidence_id,
+            "study_id": study_id,
+            "track": study.track,
+            "source_url": source_url,
+            "source_path": source_relative if source_path_value else None,
+            "sha256": source_hash,
+            "hash_of": hash_of,
+            "lines": lines_value or None,
+            "quote": "" if withheld else quote,
+            "quote_withheld": withheld,
+            "license": license_text,
+            "status": status,
+            "retrieved_at": retrieved_at,
+            "added_at": _utc_now(),
+        }
+        path, relative = self._evidence_path()
+        _, blocked = await _authorize(
+            self.ctx,
+            tool="evidence_add",
+            action="write",
+            resource=relative,
+            preview=_json(record),
+            preview_kind="content",
+        )
+        if blocked:
+            return blocked
+        existing = _read_jsonl(path) if path.is_file() else []
+        if any(
+            _record_id(item, ("evidence_id", "id", "evidenceId")) == evidence_id
+            for item in existing
+        ):
+            raise ToolInputError(f"evidence already exists: {evidence_id}")
+        _append_jsonl(path, record)
+        written = [
+            item
+            for item in _read_jsonl(path)
+            if _record_id(item, ("evidence_id", "id", "evidenceId")) == evidence_id
+        ]
+        if not written or written[-1].get("sha256") != source_hash:
+            return _fail("evidence_add", "post-write verification failed")
+        payload: dict[str, Any] = {
+            "path": relative,
+            "evidence": record,
+            "quote_withheld": withheld,
+        }
+        if withheld:
+            payload["notice"] = (
+                "quote withheld: the study license is restrictive or unknown"
+            )
+        validation = await self._auto_validate()
+        if validation is not None:
+            payload["validation"] = validation
+        return _ok("evidence_add", payload)
+
+    async def _claim_add(self, args: dict[str, Any]) -> ToolResult:
+        claim_id = _check_id(_string_arg(args, "claim_id"), "claim_id")
+        study_id = _string_arg(args, "study_id")
+        text = _string_arg(args, "text")
+        if not text.strip():
+            raise ToolInputError("text must not be empty")
+        status = _evidence_status(args.get("status"))
+        evidence_ids = _id_list(args.get("evidence_ids"))
+        number_ids = _id_list(args.get("number_ids"))
+        find_study(self.ctx.workspace.root, study_id)
+        evidence_path, _ = self._evidence_path()
+        known_evidence = {
+            _record_id(item, ("evidence_id", "id", "evidenceId"))
+            for item in (_read_jsonl(evidence_path) if evidence_path.is_file() else [])
+        }
+        missing = [item for item in evidence_ids if item not in known_evidence]
+        if missing:
+            raise ToolInputError(f"unknown evidence ids: {', '.join(missing)}")
+        numbers_path, _ = self._numbers_path()
+        known_numbers = {
+            _record_id(item, ("number_id", "id", "number"))
+            for item in (_numbers_records(numbers_path) if numbers_path.is_file() else [])
+        }
+        missing_numbers = [item for item in number_ids if item not in known_numbers]
+        if missing_numbers:
+            raise ToolInputError(f"unknown number ids: {', '.join(missing_numbers)}")
+        directory = self.ctx.workspace.root / "corpus/claims"
+        path = directory / f"{claim_id}.md"
+        relative = f"corpus/claims/{claim_id}.md"
+        if path.exists():
+            raise ToolInputError(f"claim already exists: {claim_id}")
+        header = ["---", f"claim_id: {claim_id}", f"study_id: {study_id}", f"status: {status}"]
+        if evidence_ids:
+            header.append("evidence_ids: " + ", ".join(evidence_ids))
+        if number_ids:
+            header.append("number_ids: " + ", ".join(number_ids))
+        header.extend(["---", ""])
+        content = "\n".join(header) + text.rstrip() + "\n"
+        _, blocked = await _authorize(
+            self.ctx,
+            tool="claim_add",
+            action="write",
+            resource=relative,
+            preview=content,
+            preview_kind="content",
+        )
+        if blocked:
+            return blocked
+        atomic_write_text(path, content, mode=0o644)
+        try:
+            parsed, body = parse_frontmatter(path.read_text(encoding="utf-8"))
+        except PandaError as exc:
+            return _fail("claim_add", f"post-write verification failed: {exc.message}")
+        if parsed.get("claim_id") != claim_id or parsed.get("status") != status:
+            return _fail("claim_add", "post-write verification failed")
+        payload = {
+            "path": relative,
+            "claim": {
+                "claim_id": claim_id,
+                "study_id": study_id,
+                "status": status,
+                "evidence_ids": evidence_ids,
+                "number_ids": number_ids,
+                "body_chars": len(body.strip()),
+            },
+        }
+        validation = await self._auto_validate()
+        if validation is not None:
+            payload["validation"] = validation
+        return _ok("claim_add", payload)
+
+    async def _number_add(self, args: dict[str, Any]) -> ToolResult:
+        number_id = _check_id(_string_arg(args, "number_id"), "number_id")
+        value = args.get("value")
+        if value is None or (isinstance(value, str) and not value.strip()):
+            raise ToolInputError("value is required")
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+            raise ToolInputError("value must be a number or a string")
+        unit = _string_arg(args, "unit", default="") or ""
+        evidence_id = _string_arg(args, "evidence_id")
+        study_id = _string_arg(args, "study_id", default="") or ""
+        evidence_path, _ = self._evidence_path()
+        evidence_records = _read_jsonl(evidence_path) if evidence_path.is_file() else []
+        source = next(
+            (
+                item
+                for item in evidence_records
+                if _record_id(item, ("evidence_id", "id", "evidenceId")) == evidence_id
+            ),
+            None,
+        )
+        if source is None:
+            raise ToolInputError(f"unknown evidence id: {evidence_id}")
+        if not study_id:
+            study_id = str(source.get("study_id") or "")
+        record: dict[str, Any] = {
+            "number_id": number_id,
+            "value": value,
+            "unit": unit,
+            "evidence_id": evidence_id,
+        }
+        if study_id:
+            record["study_id"] = study_id
+        path, relative = self._numbers_path()
+        _, blocked = await _authorize(
+            self.ctx,
+            tool="number_add",
+            action="write",
+            resource=relative,
+            preview=_json(record),
+            preview_kind="content",
+        )
+        if blocked:
+            return blocked
+        existing = _numbers_records(path) if path.is_file() else []
+        if any(
+            _record_id(item, ("number_id", "id", "number")) == number_id for item in existing
+        ):
+            raise ToolInputError(f"number already exists: {number_id}")
+        raw = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
+        if isinstance(raw, list):
+            raw.append(record)
+        elif isinstance(raw, dict):
+            target = next(
+                (
+                    raw[key]
+                    for key in ("numbers", "items", "data")
+                    if isinstance(raw.get(key), list)
+                ),
+                None,
+            )
+            if target is not None:
+                target.append(record)
+            else:
+                raw[number_id] = record
+        else:
+            raise ToolInputError("numbers.json must contain a list or object")
+        atomic_write_text(path, json.dumps(raw, indent=2, ensure_ascii=False) + "\n", mode=0o644)
+        written = {
+            _record_id(item, ("number_id", "id", "number")): item
+            for item in _numbers_records(path)
+        }
+        if number_id not in written or str(written[number_id].get("value")) != str(value):
+            return _fail("number_add", "post-write verification failed")
+        payload = {"path": relative, "number": record}
+        validation = await self._auto_validate()
+        if validation is not None:
+            payload["validation"] = validation
+        return _ok("number_add", payload)
     # ---- specs ----
     def _build_specs(self) -> list[ToolSpec]:
         obj: dict[str, Any] = {"type": "object"}
@@ -1188,6 +1564,24 @@ class ToolRegistry:
                         "fixed_strings": {"type": "boolean", "default": False},
                     },
                     "required": ["pattern"],
+                    "additionalProperties": False,
+                },
+            ),
+            ToolSpec(
+                "repo_map",
+                "Ranked symbol map (functions/classes) for a query, with path:line; "
+                "cheaper than reading whole files.",
+                {
+                    **obj,
+                    "properties": {
+                        "query": {"type": "string", "default": ""},
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 200,
+                            "default": 20,
+                        },
+                    },
                     "additionalProperties": False,
                 },
             ),
@@ -1337,6 +1731,33 @@ class ToolRegistry:
                 },
             ),
             ToolSpec(
+                "evidence_add",
+                "Append an evidence record to corpus/evidence/evidence.jsonl. "
+                "The tool computes the sha256 (from source_path when given, else from the quote), "
+                "takes the license from the study registry, withholds the quote when the license "
+                "is restrictive or unknown, and never accepts status 'verified'.",
+                {
+                    **obj,
+                    "properties": {
+                        "study_id": {"type": "string"},
+                        "source_url": {"type": "string"},
+                        "source_path": {"type": "string"},
+                        "lines": {"type": "string"},
+                        "quote": {"type": "string"},
+                        "status": {
+                            "type": "string",
+                            "enum": list(EVIDENCE_STATUSES),
+                            "default": "unverified",
+                        },
+                        "evidence_id": {"type": "string"},
+                        "retrieved_at": {"type": "string"},
+                    },
+                    "required": ["study_id", "source_url"],
+                    "additionalProperties": False,
+                },
+                read_only=False,
+            ),
+            ToolSpec(
                 "claim_list",
                 "List claims from corpus/claims/*.md frontmatter.",
                 {
@@ -1363,6 +1784,29 @@ class ToolRegistry:
                 },
             ),
             ToolSpec(
+                "claim_add",
+                "Create corpus/claims/<claim_id>.md with frontmatter. "
+                "Referenced evidence/number ids must already exist; status 'verified' is refused.",
+                {
+                    **obj,
+                    "properties": {
+                        "claim_id": {"type": "string"},
+                        "study_id": {"type": "string"},
+                        "text": {"type": "string"},
+                        "status": {
+                            "type": "string",
+                            "enum": list(EVIDENCE_STATUSES),
+                            "default": "unverified",
+                        },
+                        "evidence_ids": {"type": "array", "items": {"type": "string"}},
+                        "number_ids": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["claim_id", "study_id", "text"],
+                    "additionalProperties": False,
+                },
+                read_only=False,
+            ),
+            ToolSpec(
                 "number_list",
                 "List numbers from corpus/numbers.json with their evidence link.",
                 {
@@ -1387,6 +1831,24 @@ class ToolRegistry:
                     "required": ["number_id"],
                     "additionalProperties": False,
                 },
+            ),
+            ToolSpec(
+                "number_add",
+                "Append a number to corpus/numbers.json, linked to an existing evidence_id; "
+                "keeps the file's existing shape.",
+                {
+                    **obj,
+                    "properties": {
+                        "number_id": {"type": "string"},
+                        "value": {"type": ["number", "string"]},
+                        "unit": {"type": "string"},
+                        "evidence_id": {"type": "string"},
+                        "study_id": {"type": "string"},
+                    },
+                    "required": ["number_id", "value", "evidence_id"],
+                    "additionalProperties": False,
+                },
+                read_only=False,
             ),
         ]
 

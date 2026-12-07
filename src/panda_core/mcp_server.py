@@ -105,6 +105,14 @@ class LoopbackOnlyMiddleware:
         await self.app(scope, receive, send)
 
 
+def build_http_app(server: Any) -> Any:
+    """The streamable HTTP app wrapped in the loopback-only guard."""
+
+    app = server.streamable_http_app()
+    app.add_middleware(LoopbackOnlyMiddleware)
+    return app
+
+
 def create_server(
     service: PandaService,
     *,
@@ -218,9 +226,7 @@ def serve(
         else:
             # Wrap the streamable HTTP app so the guard runs before any tool.
             uvicorn = importlib.import_module("uvicorn")
-            app = server.streamable_http_app()
-            app.add_middleware(LoopbackOnlyMiddleware)
-            uvicorn.run(app, host=host, port=port)
+            uvicorn.run(build_http_app(server), host=host, port=port)
     finally:
         service.close()
 
@@ -230,6 +236,7 @@ __all__ = [
     "LOOPBACK_HOSTS",
     "LoopbackOnlyMiddleware",
     "TRANSPORTS",
+    "build_http_app",
     "create_server",
     "serve",
     "validate_transport",

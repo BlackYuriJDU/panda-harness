@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from panda_core.errors import ConfigError
-from panda_core.mcp_server import create_server, validate_transport
+from panda_core.mcp_server import build_http_app, create_server, validate_transport
 from panda_core.service import PandaService
 from panda_core.session import SessionLog
 from panda_core.workspace import Workspace
@@ -228,3 +228,22 @@ def test_http_server_keeps_loopback_settings(workspace: Workspace) -> None:
     assert server.settings.host == "127.0.0.1"
     assert server.settings.port == 8799
     assert server.streamable_http_app() is not None
+
+
+def test_http_app_enforces_loopback_host_and_origin(workspace: Workspace) -> None:
+    pytest.importorskip("mcp.server.fastmcp")
+    pytest.importorskip("starlette.testclient")
+    from starlette.testclient import TestClient
+
+    def fresh_app():
+        server = create_server(
+            PandaService(workspace, autocreate_session=False), host="127.0.0.1", port=8799
+        )
+        return build_http_app(server)
+
+    with TestClient(fresh_app(), base_url="http://127.0.0.1:8799") as client:
+        assert client.get("/mcp").status_code != 403
+        assert client.get("/mcp", headers={"origin": "http://localhost:5173"}).status_code != 403
+        assert client.get("/mcp", headers={"origin": "http://evil.example"}).status_code == 403
+    with TestClient(fresh_app(), base_url="http://evil.example") as client:
+        assert client.get("/mcp").status_code == 403

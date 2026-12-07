@@ -292,17 +292,25 @@ REPL, headless `run`, and the MCP export.
 | Workspace | `workspace_info`, `read_file`, `list_files`, `grep` |
 | Validation | `validate`, `policy_check` |
 | Studies | `study_list`, `study_show` |
-| Evidence | `evidence_list`, `evidence_show` |
-| Claims | `claim_list`, `claim_show` |
-| Numbers | `number_list`, `number_show` |
+| Evidence | `evidence_list`, `evidence_show`, `evidence_add` |
+| Claims | `claim_list`, `claim_show`, `claim_add` |
+| Numbers | `number_list`, `number_show`, `number_add` |
 | Writes | `write_file`, `edit_file` (create/replace, exact-string edit) |
 | Process | `run_shell` (argv array, no shell, bounded timeout, `cwd` inside root) |
 | Provenance | `session_note` |
 
 Every path is resolved inside the workspace before use. Reads outside the
 workspace, secret paths, and traversal are refused by policy or by path
-resolution, not by prompt text. `write_file`, `edit_file`, and `run_shell` are
-the non-read-only tools and require a policy `allow` (or an approved `ask`).
+resolution, not by prompt text. `write_file`, `edit_file`, `run_shell`,
+`evidence_add`, `claim_add`, and `number_add` are the non-read-only tools and
+require a policy `allow` (or an approved `ask`).
+
+The write tools keep provenance honest by construction: `evidence_add` computes
+the `sha256` itself (from `source_path` when given, otherwise from the quote),
+copies the license from the study registry, withholds the quote when that
+license is restrictive or unknown, and refuses `status: verified`; `claim_add`
+only accepts evidence/number ids that already exist; `number_add` only accepts
+an evidence id that already exists.
 
 ## 8. Policy and approvals
 
