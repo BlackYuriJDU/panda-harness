@@ -10,13 +10,13 @@ from typer.testing import CliRunner
 
 from panda_cli.main import app
 from panda_core.bench import (
-    baseline_payload,
     BASELINE_SCHEMA,
     BUILTIN_CASES,
     CaseMetrics,
+    PromptCacheModel,
+    baseline_payload,
     compare_baseline,
     load_baseline,
-    PromptCacheModel,
     run_bench,
     run_case,
 )
