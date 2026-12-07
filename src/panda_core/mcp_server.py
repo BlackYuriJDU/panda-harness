@@ -7,10 +7,12 @@ them `<server>_<tool>`; with the server named `panda` they become
 
 from __future__ import annotations
 
+import importlib
 import json
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from panda_core.errors import ConfigError, DependencyError, PandaError
 from panda_core.service import PandaService
@@ -53,6 +55,54 @@ def validate_transport(transport: str, host: str, port: int) -> None:
         )
     if not 1 <= port <= 65535:
         raise ConfigError(f"MCP HTTP port is out of range: {port}")
+
+
+def _loopback_authority(value: str) -> bool:
+    """True when a Host or Origin authority names a loopback host."""
+
+    parsed = urlsplit(value if "://" in value else f"//{value}")
+    return parsed.hostname in LOOPBACK_HOSTS
+
+
+class LoopbackOnlyMiddleware:
+    """ASGI guard against DNS rebinding: loopback Host and Origin only.
+
+    The HTTP surface has no authentication, so a browser page served from a
+    hostile origin must not be able to reach it by rebinding its own hostname.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "http":
+            headers = {
+                name.decode("latin-1").lower(): value.decode("latin-1")
+                for name, value in scope.get("headers", [])
+            }
+            host = headers.get("host", "")
+            origin = headers.get("origin")
+            allowed = (
+                bool(host)
+                and _loopback_authority(host)
+                and (origin is None or _loopback_authority(origin))
+            )
+            if not allowed:
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 403,
+                        "headers": [(b"content-type", b"text/plain; charset=utf-8")],
+                    }
+                )
+                await send(
+                    {
+                        "type": "http.response.body",
+                        "body": b"forbidden: non-loopback Host/Origin\n",
+                    }
+                )
+                return
+        await self.app(scope, receive, send)
 
 
 def create_server(
@@ -163,7 +213,14 @@ def serve(
             flush=True,
         )
     try:
-        server.run(transport=transport)
+        if transport == "stdio":
+            server.run(transport="stdio")
+        else:
+            # Wrap the streamable HTTP app so the guard runs before any tool.
+            uvicorn = importlib.import_module("uvicorn")
+            app = server.streamable_http_app()
+            app.add_middleware(LoopbackOnlyMiddleware)
+            uvicorn.run(app, host=host, port=port)
     finally:
         service.close()
 
@@ -171,6 +228,7 @@ def serve(
 __all__ = [
     "INSTRUCTIONS",
     "LOOPBACK_HOSTS",
+    "LoopbackOnlyMiddleware",
     "TRANSPORTS",
     "create_server",
     "serve",

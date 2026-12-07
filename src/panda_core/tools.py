@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import hashlib
 import json
 import os
 import re
@@ -20,6 +21,7 @@ from typing import Any
 
 from panda_core.atomic import atomic_write_text
 from panda_core.errors import PandaError
+from panda_core.mcp_client import StdioMCPClient
 from panda_core.policy import Decision, PolicyEngine
 from panda_core.process import run_command
 from panda_core.provider import status_snapshot
@@ -32,6 +34,7 @@ IGNORED_DIRS = {
     ".git",
     ".hg",
     ".svn",
+    ".panda",
     ".venv",
     "venv",
     "node_modules",
@@ -136,7 +139,13 @@ def _json(payload: Any) -> str:
 def _cap(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
-    return text[:limit] + f"\n[truncated {len(text) - limit} chars]"
+    hidden = len(text) - limit
+    return (
+        text[:limit]
+        + f"\n[truncated {hidden} chars; re-request a narrower slice: "
+        "start_line/max_lines for read_file, a narrower glob or max_matches for grep, "
+        "a smaller cwd or argv for run_shell]"
+    )
 
 
 _SECRET_ENV_NAMES = frozenset(
@@ -397,6 +406,8 @@ class ToolRegistry:
             "number_show": self._number_show,
         }
         self._specs: dict[str, ToolSpec] = {spec.name: spec for spec in self._build_specs()}
+        self._mcp_started = False
+        self._mcp_clients: dict[str, StdioMCPClient] = {}
     # ---- contract ----
     def specs(self) -> list[ToolSpec]:
         return list(self._specs.values())
@@ -448,6 +459,130 @@ class ToolRegistry:
             return _fail(name, f"filesystem error: {exc.strerror or exc}")
         except (ValueError, TypeError) as exc:
             return _fail(name, f"invalid arguments: {exc}")
+
+    # ---- MCP tools ----
+    async def ensure_mcp(self) -> list[str]:
+        """Start configured MCP servers once and register their tools.
+
+        Every MCP tool call is still authorized per call as action `tool`
+        (default `ask`); a server's `read_only` flag never grants anything.
+        """
+
+        if self._mcp_started:
+            return []
+        self._mcp_started = True
+        servers = self.ctx.workspace.config.mcp.servers
+        if not servers:
+            return []
+        import atexit
+
+        atexit.register(self._terminate_mcp)
+        added: list[str] = []
+        for server_name, server in servers.items():
+            client = StdioMCPClient(
+                server_name,
+                server.command,
+                env={**_scrubbed_env(), **server.env},
+                timeout=server.timeout_seconds,
+            )
+            try:
+                await client.start()
+            except PandaError as exc:
+                self._log_mcp("mcp.error", {"server": server_name, "error": exc.message})
+                await client.close()
+                continue
+            self._mcp_clients[server_name] = client
+            registered: list[str] = []
+            for tool in client.tools:
+                tool_name = tool.get("name")
+                if not isinstance(tool_name, str) or not tool_name:
+                    continue
+                full = f"mcp__{server_name}__{tool_name}"
+                schema = tool.get("inputSchema")
+                parameters = (
+                    schema if isinstance(schema, dict) else {"type": "object", "properties": {}}
+                )
+                description = str(
+                    tool.get("description") or f"MCP tool {tool_name} on {server_name}"
+                )
+                self._handlers[full] = self._mcp_handler(server_name, tool_name)
+                self._specs[full] = ToolSpec(
+                    name=full,
+                    description=description,
+                    parameters=parameters,
+                    read_only=False,
+                )
+                registered.append(full)
+                added.append(full)
+            self._log_mcp("mcp.ready", {"server": server_name, "tools": registered})
+        return added
+
+    async def close_mcp(self) -> None:
+        clients, self._mcp_clients = self._mcp_clients, {}
+        for client in clients.values():
+            await client.close()
+
+    def _terminate_mcp(self) -> None:
+        for client in self._mcp_clients.values():
+            client.terminate_now()
+
+    def _log_mcp(self, event: str, payload: dict[str, Any]) -> None:
+        if self.ctx.session is not None:
+            self.ctx.session.append(event, payload)
+
+    def _mcp_handler(
+        self, server: str, tool: str
+    ) -> Callable[[dict[str, Any]], Awaitable[ToolResult]]:
+        async def run(args: dict[str, Any]) -> ToolResult:
+            return await self._mcp_call(server, tool, args)
+
+        return run
+
+    async def _mcp_call(self, server: str, tool: str, args: dict[str, Any]) -> ToolResult:
+        full = f"mcp__{server}__{tool}"
+        arguments = json.dumps(args, sort_keys=True, ensure_ascii=False)
+        decision, blocked = await _authorize(
+            self.ctx,
+            tool=full,
+            action="tool",
+            resource=full,
+            preview=arguments[:PREVIEW_LIMIT],
+            preview_kind="json",
+        )
+        if blocked:
+            return blocked
+        client = self._mcp_clients[server]
+        result = await client.call_tool(tool, args)
+        content = result.get("content")
+        parts = [
+            part["text"]
+            for part in content
+            if isinstance(part, dict)
+            and part.get("type") == "text"
+            and isinstance(part.get("text"), str)
+        ] if isinstance(content, list) else []
+        text = "\n".join(parts) if parts else _json(result)
+        is_error = bool(result.get("isError", False))
+        if self.ctx.session is not None:
+            self.ctx.session.append(
+                "mcp.call",
+                {
+                    "server": server,
+                    "tool": tool,
+                    "rule": decision.rule_id if decision else None,
+                    "args_sha256": hashlib.sha256(arguments.encode("utf-8")).hexdigest(),
+                    "result_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                    "result_bytes": len(text.encode("utf-8")),
+                    "is_error": is_error,
+                },
+            )
+        payload = {"server": server, "tool": tool, "is_error": is_error}
+        capped = _cap(text, DEFAULT_OUTPUT_LIMIT)
+        if is_error:
+            return ToolResult(
+                ok=False, content=capped, data={"ok": False, "tool": full, **payload}
+            )
+        return _ok(full, payload, text=capped)
 
     # ---- read tools ----
     async def _workspace_info(self, args: dict[str, Any]) -> ToolResult:
@@ -544,10 +679,17 @@ class ToolRegistry:
             return blocked
         matches: list[str] = []
         files_scanned = 0
+        files_skipped = 0
         truncated = False
         root = self.ctx.workspace.root.resolve()
         for candidate in _iter_files(self.ctx.workspace.root, glob, 5_000):
             if not candidate.is_file() or candidate.stat().st_size > MAX_READ_BYTES:
+                continue
+            relative_path = candidate.relative_to(root).as_posix()
+            # A file the read policy would refuse must never be scanned, or grep
+            # becomes a read bypass for secret paths and session ledgers.
+            if self.ctx.policy.decide("read", relative_path).effect != "allow":
+                files_skipped += 1
                 continue
             files_scanned += 1
             try:
@@ -557,7 +699,7 @@ class ToolRegistry:
             if b"\x00" in raw[:2048]:
                 continue
             text = raw.decode("utf-8", "replace")
-            relative = candidate.relative_to(root).as_posix()
+            relative = relative_path
             for number, line in enumerate(text.splitlines(), start=1):
                 if regex.search(line):
                     matches.append(f"{relative}:{number}: {line[:300]}")
@@ -572,6 +714,7 @@ class ToolRegistry:
                 "pattern": pattern,
                 "glob": glob,
                 "files_scanned": files_scanned,
+                "files_skipped": files_skipped,
                 "count": len(matches),
                 "matches": matches,
                 "truncated": truncated,
@@ -616,6 +759,23 @@ class ToolRegistry:
             data=payload,
         )
 
+    async def _auto_validate(self) -> dict[str, Any] | None:
+        """Validate the corpus after a write so the agent sees breakage immediately."""
+
+        workspace = self.ctx.workspace
+        if not workspace.config.auto_validate or not workspace.validator_path.is_file():
+            return None
+        report = await asyncio.to_thread(
+            lambda: Validator(
+                workspace.root,
+                script=workspace.validator_path,
+                node=workspace.config.node,
+                min_major=workspace.config.node_min_major,
+                timeout=workspace.config.timeouts.validate_seconds,
+            ).run()
+        )
+        return report.to_dict()
+
     async def _policy_check(self, args: dict[str, Any]) -> ToolResult:
         action = _string_arg(args, "action")
         resource = _string_arg(args, "resource")
@@ -649,13 +809,24 @@ class ToolRegistry:
         path, relative = resolve_inside(self.ctx.workspace.root, path_value)
         if path.is_dir():
             raise ToolInputError(f"path is a directory: {relative}")
+        # Authorize before reading: a denied write must not read the file.
+        decision = self.ctx.policy.decide("write", relative)
+        if decision.effect in {"deny", "hard_deny"}:
+            return _blocked("write_file", decision, "policy denies this action")
+        readable = self.ctx.policy.decide("read", relative).effect == "allow"
         before = ""
-        if path.is_file():
+        if path.is_file() and readable:
             try:
                 before = path.read_text(encoding="utf-8", errors="replace")
             except OSError as exc:
                 raise ToolInputError(f"cannot read existing file: {exc}") from exc
-        preview = _diff_preview(relative, before, content)
+        if path.is_file() and not readable:
+            preview = (
+                f"{relative}: existing content withheld by read policy\n"
+                + _diff_preview(relative, "", content)
+            )
+        else:
+            preview = _diff_preview(relative, before, content)
         _, blocked = await _authorize(
             self.ctx,
             tool="write_file",
@@ -666,7 +837,7 @@ class ToolRegistry:
         )
         if blocked:
             return blocked
-        changed = before != content
+        changed = (not readable) or before != content
         if changed:
             atomic_write_text(path, content, mode=0o644)
             try:
@@ -680,15 +851,16 @@ class ToolRegistry:
                     "write_file",
                     "post-write verification failed: content differs after write",
                 )
-        return _ok(
-            "write_file",
-            {
-                "path": relative,
-                "bytes": len(content.encode("utf-8")),
-                "changed": changed,
-                "created": not before and changed,
-            },
-        )
+        payload: dict[str, Any] = {
+            "path": relative,
+            "bytes": len(content.encode("utf-8")),
+            "changed": changed,
+            "created": readable and not before and changed,
+        }
+        validation = await self._auto_validate()
+        if validation is not None:
+            payload["validation"] = validation
+        return _ok("write_file", payload)
 
     async def _edit_file(self, args: dict[str, Any]) -> ToolResult:
         path_value = _string_arg(args, "path")
@@ -700,6 +872,15 @@ class ToolRegistry:
         path, relative = resolve_inside(self.ctx.workspace.root, path_value)
         if not path.is_file():
             raise ToolInputError(f"file not found: {relative}")
+        # Authorize before reading: a denied edit must not read the file.
+        decision = self.ctx.policy.decide("edit", relative)
+        if decision.effect in {"deny", "hard_deny"}:
+            return _blocked("edit_file", decision, "policy denies this action")
+        read_decision = self.ctx.policy.decide("read", relative)
+        if read_decision.effect != "allow":
+            return _blocked(
+                "edit_file", read_decision, "cannot edit a file the read policy refuses"
+            )
         if path.stat().st_size > MAX_WRITE_BYTES:
             raise ToolInputError(f"file exceeds {MAX_WRITE_BYTES} bytes")
         before = path.read_text(encoding="utf-8", errors="replace")
@@ -732,14 +913,15 @@ class ToolRegistry:
                 "edit_file",
                 "post-write verification failed: content differs after edit",
             )
-        return _ok(
-            "edit_file",
-            {
-                "path": relative,
-                "replacements": count if replace_all else 1,
-                "bytes": len(after.encode("utf-8")),
-            },
-        )
+        payload: dict[str, Any] = {
+            "path": relative,
+            "replacements": count if replace_all else 1,
+            "bytes": len(after.encode("utf-8")),
+        }
+        validation = await self._auto_validate()
+        if validation is not None:
+            payload["validation"] = validation
+        return _ok("edit_file", payload)
 
     async def _run_shell(self, args: dict[str, Any]) -> ToolResult:
         argv = args.get("argv")

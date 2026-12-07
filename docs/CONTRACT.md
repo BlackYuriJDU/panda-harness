@@ -116,11 +116,19 @@ enabled legacy export both produce a warning line.
 | `timeouts.run_seconds` | `null` (no limit) |
 | `logging.redact` | `true` |
 | `logging.log_tasks` | `true` |
+| `auto_validate` | `true` (validate the corpus after every successful write) |
+| `mcp.servers` | `{}` (external stdio MCP servers; see below) |
 
 `validator` and `instructions` must be relative paths that stay inside the
 workspace. `model` must use the `provider/model` form and its provider must
 match `provider.name`. The API key itself is never stored in the workspace; only
 the environment variable name is.
+
+`mcp.servers.<name>` takes `command` (argv list), optional `env`, `timeout_seconds`
+(default 30) and `read_only` (advisory only). Each server's tools are registered as
+`mcp__<name>__<tool>` and every call is authorized as action `tool`, which defaults
+to `ask`: a `read_only` flag never grants access. Server processes inherit a
+credential-scrubbed environment, never the harness or provider secrets.
 
 ## 4. Commands
 
@@ -154,7 +162,8 @@ stderr; a consumer must use the exit code, not string matching.
 ### 4.1 `panda run` and `panda chat`
 
 ```text
-panda run "<task>" [--model M] [--max-steps N] [--timeout S] [--session ID]
+panda run "<task>" [--model M] [--max-steps N] [--max-tokens N] [--max-cost USD]
+                   [--timeout S] [--session ID]
                    [--auto] [--private] [--dry-run] [--json] [--quiet]
 panda chat [--model M] [--max-steps N] [--session ID] [--auto] [--private]
            [--plain]
@@ -164,6 +173,10 @@ panda chat [--model M] [--max-steps N] [--session ID] [--auto] [--private]
   the model call (exit `4` with a hint naming the environment variable).
 - A **turn** is one user message plus up to `--max-steps` model steps
   (default `24`) with tool calls in between.
+- `--max-tokens` and `--max-cost` stop the run with status `budget_exceeded` once
+  the accumulated usage passes the limit. The check runs after each step, so the
+  last call can overshoot by one step; cost only applies when the provider prices
+  the call (unknown pricing is never guessed).
 - `--auto` approves every `ask` decision for the process. Without a human at a
   prompt, `ask` is denied.
 - `--dry-run` records `run.plan`, prints model/provider/tools/session, closes the

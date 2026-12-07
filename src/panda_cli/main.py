@@ -452,6 +452,12 @@ def run_command(
     max_steps: int = typer.Option(
         DEFAULT_MAX_STEPS, "--max-steps", min=1, max=200, help="Maximum model steps."
     ),
+    max_tokens: int | None = typer.Option(
+        None, "--max-tokens", min=1, help="Stop the run after this many total tokens."
+    ),
+    max_cost: float | None = typer.Option(
+        None, "--max-cost", min=0.000001, help="Stop the run after this many USD (if priced)."
+    ),
     timeout: int | None = typer.Option(None, "--timeout", help="Run timeout in seconds."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Print the plan; do not call the model."),
     quiet: bool = typer.Option(False, "--quiet", help="Do not print the session id."),
@@ -478,12 +484,17 @@ def run_command(
         "model": selected_model,
         "provider": workspace.config.provider.name,
         "max_steps": max_steps,
+        "max_tokens": max_tokens,
+        "max_cost_usd": max_cost,
         "cwd": str(workspace.root),
         "git": workspace.git_state(),
     }
 
     if dry_run:
-        runtime = _runtime(workspace, log, selected_model, max_steps, private, auto)
+        runtime = _runtime(
+            workspace, log, selected_model, max_steps, private, auto,
+            max_tokens=max_tokens, max_cost_usd=max_cost,
+        )
         log.append("run.plan", {**run_data, "tools": runtime.tools.names()})
         _close_quietly(log, "planned")
         typer.echo(f"model: {selected_model}")
@@ -513,7 +524,8 @@ def run_command(
 
     async def _execute() -> Any:
         runtime = _runtime(
-            workspace, log, selected_model, max_steps, private, auto, on_event=on_event
+            workspace, log, selected_model, max_steps, private, auto,
+            on_event=on_event, max_tokens=max_tokens, max_cost_usd=max_cost,
         )
         try:
             return await runtime.ask(task_text)
@@ -575,6 +587,8 @@ def _runtime(
     *,
     on_event: Any = None,
     approver: Any = None,
+    max_tokens: int | None = None,
+    max_cost_usd: float | None = None,
 ) -> ChatRuntime:
     from panda_cli.runtime import ChatRuntime
 
@@ -587,6 +601,8 @@ def _runtime(
         session=log,
         approver=approver,
         on_event=on_event,
+        max_tokens=max_tokens,
+        max_cost_usd=max_cost_usd,
     )
 
 

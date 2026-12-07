@@ -407,7 +407,13 @@ def test_anthropic_request_uses_messages_shape_and_headers() -> None:
     assert captured["headers"]["x-opencode-session"]
     payload = captured["payload"]
     assert payload["model"] == "claude-haiku-5-5"
-    assert payload["system"] == "rules one\n\nrules two"
+    assert payload["system"] == [
+        {
+            "type": "text",
+            "text": "rules one\n\nrules two",
+            "cache_control": {"type": "ephemeral"},
+        }
+    ]
     assert payload["stream"] is True
     assert payload["max_tokens"] == ProviderSettings().max_output_tokens
     # Claude rejects temperature on newer models; the adapter must omit it.

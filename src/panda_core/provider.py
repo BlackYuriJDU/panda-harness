@@ -1330,7 +1330,16 @@ class OpenCodeProvider:
             "stream": True,
         }
         if system_parts:
-            payload["system"] = "\n\n".join(system_parts)
+            # One cache breakpoint at the end of the static prefix (tools +
+            # system) turns repeated turns into cache reads instead of full
+            # input billing. The adapter is Anthropic-only.
+            payload["system"] = [
+                {
+                    "type": "text",
+                    "text": "\n\n".join(system_parts),
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ]
         if tool_payload:
             payload["tools"] = tool_payload
         headers = {**self._headers(session_id=session_id, anthropic=True)}

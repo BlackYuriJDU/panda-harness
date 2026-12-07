@@ -198,3 +198,44 @@ def test_events_after_end_are_reported(sessions_dir: Path) -> None:
     verification = log.verify()
     assert not verification.ok
     assert any(issue.code == "event_after_end" for issue in verification.errors)
+
+
+def test_append_retries_short_writes(sessions_dir: Path, monkeypatch) -> None:
+    import panda_core.session as session_mod
+
+    log = SessionLog.create(sessions_dir, label="short")
+    real = session_mod.os.write
+
+    def partial(fd: int, data: bytes) -> int:
+        return real(fd, bytes(data[: max(1, len(data) // 3)]))
+
+    monkeypatch.setattr(session_mod.os, "write", partial)
+    log.append("note", {"message": "y" * 120})
+    monkeypatch.undo()
+    assert log.verify().ok
+    assert list(log.events())[-1].data["message"] == "y" * 120
+
+
+def test_append_rolls_back_a_failed_write(sessions_dir: Path, monkeypatch) -> None:
+    import panda_core.session as session_mod
+
+    log = SessionLog.create(sessions_dir, label="rollback")
+    real = session_mod.os.write
+    calls = {"n": 0}
+
+    def failing(fd: int, data: bytes) -> int:
+        if calls["n"] == 0:
+            calls["n"] += 1
+            return real(fd, bytes(data[:5]))
+        raise OSError("disk full")
+
+    monkeypatch.setattr(session_mod.os, "write", failing)
+    with pytest.raises(OSError):
+        log.append("note", {"message": "lost"})
+    monkeypatch.undo()
+    assert log.verify().ok
+    log.append("note", {"message": "after"})
+    assert log.verify().ok
+    assert [event.data["message"] for event in log.events() if event.type == "note"] == [
+        "after"
+    ]

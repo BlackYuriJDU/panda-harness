@@ -40,6 +40,8 @@ def make_agent(
     max_steps: int = 4,
     private: bool = False,
     context_window: int | None = None,
+    max_tokens: int | None = None,
+    max_cost_usd: float | None = None,
 ) -> tuple[Agent, SessionLog, FakeProvider]:
     session = SessionLog.create(workspace.sessions_dir, label="agent-test")
     policy, _ = load_policy_or_default(workspace.policy_path)
@@ -59,6 +61,8 @@ def make_agent(
         approver=approver,
         private=private,
         context_window=context_window,
+        max_tokens=max_tokens,
+        max_cost_usd=max_cost_usd,
     )
     return agent, session, provider
 
@@ -254,6 +258,43 @@ def test_usage_event_is_logged(workspace) -> None:
     assert payloads[-1]["usage"]["total_tokens"] == 12
 
 
+def test_token_budget_stops_the_loop(workspace) -> None:
+    agent, session, provider = make_agent(
+        workspace,
+        [
+            [
+                TextDelta("one"),
+                UsageEvent(usage=Usage(prompt_tokens=8, completion_tokens=4, total_tokens=12)),
+                DoneEvent(finish_reason="stop"),
+            ],
+            [TextDelta("two"), DoneEvent(finish_reason="stop")],
+        ],
+        max_tokens=10,
+    )
+    result = asyncio.run(agent.run_turn("go"))
+    assert result.status == "budget_exceeded"
+    assert len(provider.calls) == 1
+    assert "budget.exceeded" in event_types(session)
+
+
+def test_cost_budget_stops_the_loop(workspace) -> None:
+    agent, _, provider = make_agent(
+        workspace,
+        [
+            [
+                TextDelta("one"),
+                UsageEvent(usage=Usage(total_tokens=1, cost_usd=0.05)),
+                DoneEvent(finish_reason="stop"),
+            ],
+            [TextDelta("two"), DoneEvent(finish_reason="stop")],
+        ],
+        max_cost_usd=0.01,
+    )
+    result = asyncio.run(agent.run_turn("go"))
+    assert result.status == "budget_exceeded"
+    assert len(provider.calls) == 1
+
+
 def test_provider_error_is_logged_and_reraised(workspace) -> None:
     agent, session, _ = make_agent(workspace, [[ProviderError("boom")]])
     with pytest.raises(ProviderError):
@@ -314,3 +355,45 @@ def test_system_prompt_carries_the_rules(workspace) -> None:
     assert "gse160208" in prompt
     assert str(workspace.root.as_posix()) in prompt
     assert "validate" in prompt
+
+def test_ledger_failure_marks_the_turn_unverified(workspace, monkeypatch) -> None:
+    from panda_core.errors import SessionIntegrityError
+
+    agent, session, _ = make_agent(
+        workspace, [[TextDelta("ok"), DoneEvent(finish_reason="stop")]]
+    )
+
+    def boom(*args, **kwargs):
+        raise SessionIntegrityError("probe: anchor mismatch")
+
+    monkeypatch.setattr(session, "append", boom)
+    result = asyncio.run(agent.run_turn("hi"))
+    assert result.status == "unverified"
+
+
+def test_approval_request_keeps_only_a_preview_digest(workspace) -> None:
+    target = workspace.root / "preprint" / "existing.md"
+    target.parent.mkdir()
+    target.write_text("line with marker-token-456", encoding="utf-8")
+    call = ToolCall(
+        id="call_7",
+        name="write_file",
+        arguments='{"path":"preprint/existing.md","content":"clean replacement"}',
+    )
+
+    async def allow(request: ApprovalRequest) -> bool:
+        return True
+
+    agent, session, _ = make_agent(
+        workspace,
+        [
+            [DoneEvent(finish_reason="tool_calls", tool_calls=(call,))],
+            [TextDelta("done"), DoneEvent(finish_reason="stop")],
+        ],
+        approver=allow,
+    )
+    asyncio.run(agent.run_turn("rewrite"))
+    requests = [event.data for event in session.events() if event.type == "approval.request"]
+    assert requests and requests[-1]["preview_sha256"]
+    assert "preview" not in requests[-1]
+    assert "marker-token-456" not in session.path.read_text(encoding="utf-8")

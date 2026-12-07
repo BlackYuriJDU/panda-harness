@@ -194,6 +194,8 @@ class Agent:
         on_event: Callable[[AgentEvent], None] | None = None,
         private: bool = False,
         context_window: int | None = None,
+        max_tokens: int | None = None,
+        max_cost_usd: float | None = None,
     ) -> None:
         self.workspace = workspace
         self.provider = provider
@@ -201,6 +203,8 @@ class Agent:
         self.session = session if session is not None else tools.ctx.session
         self.model = model or workspace.config.model
         self.max_steps = max(1, int(max_steps))
+        self.max_tokens = max(0, int(max_tokens)) if max_tokens else None
+        self.max_cost_usd = float(max_cost_usd) if max_cost_usd else None
         self.active_study = active_study
         self.private = private
         self._approver = approver
@@ -218,6 +222,8 @@ class Agent:
         self.last_context_tokens = 0
         self.last_steps = 0
         self._cancelled = False
+        self._ledger_failed = False
+        self._ledger_error = ""
         # The tool context is shared: one policy, one session, one approver.
         if self.session is not None:
             self.tools.ctx.session = self.session
@@ -238,13 +244,21 @@ class Agent:
             if self.session.is_closed():
                 return
             self.session.append(event_type, _shrink(data or {}))
-        except (PandaError, OSError):
-            # Provenance failure must not fabricate success, but the turn can
-            # still return the model output; the error is surfaced separately.
+        except (PandaError, OSError) as exc:
+            # A turn without a verifiable ledger cannot claim success.
+            self._ledger_failed = True
+            self._ledger_error = f"{event_type}: {exc}"
             self._emit("log_error", event_type=event_type)
 
     async def _approve(self, request: ApprovalRequest) -> bool:
-        self._log("approval.request", request.to_dict())
+        record = request.to_dict()
+        preview = record.pop("preview", "")
+        # The diff can contain credential material from a file the read policy
+        # would refuse; the ledger keeps only a digest of it.
+        digest = hashlib.sha256(preview.encode("utf-8")).hexdigest() if preview else ""
+        record["preview_sha256"] = digest
+        record["preview_chars"] = len(preview)
+        self._log("approval.request", record)
         self._emit("approval_request", **request.to_dict())
         approved = False
         if self._approver is not None:
@@ -269,6 +283,15 @@ class Agent:
         if not self.context_window:
             return 0.0
         return min(1.0, self.last_context_tokens / self.context_window)
+
+    def _budget_exceeded(self) -> bool:
+        """Token budget always applies; cost only when the provider reports it."""
+
+        if self.max_tokens and self.usage_total.total_tokens >= self.max_tokens:
+            return True
+        if self.max_cost_usd and self.usage_total.cost_usd is not None:
+            return self.usage_total.cost_usd >= self.max_cost_usd
+        return False
     # ---- context ----
     def _context_budget_chars(self) -> int:
         # Conservative chars-per-token (4) with 10% headroom for tool payloads.
@@ -279,15 +302,28 @@ class Agent:
 
     def _trim(self) -> None:
         budget = self._context_budget_chars()
+        dropped = 0
         while len(self.messages) > 2 and _messages_chars(self.messages) > budget:
             head = self.messages[1]
             self.messages.pop(1)
+            dropped += 1
             if head.get("role") == "assistant" and head.get("tool_calls"):
                 # Keep tool results paired with their assistant message.
                 while len(self.messages) > 1 and self.messages[1].get("role") == "tool":
                     self.messages.pop(1)
+                    dropped += 1
             while len(self.messages) > 1 and self.messages[1].get("role") == "tool":
                 self.messages.pop(1)
+                dropped += 1
+        if dropped:
+            self._log(
+                "context.trim",
+                {
+                    "dropped_messages": dropped,
+                    "budget_chars": budget,
+                    "chars": _messages_chars(self.messages),
+                },
+            )
         self.last_context_tokens = self.estimate_context_tokens()
 
     # ---- turn ----
@@ -320,7 +356,11 @@ class Agent:
         usage = Usage()
         status = "completed"
         try:
+            await self.tools.ensure_mcp()
             while steps < self.max_steps:
+                if self._ledger_failed:
+                    status = "unverified"
+                    break
                 steps += 1
                 self._trim()
                 step_parts: list[str] = []
@@ -368,14 +408,49 @@ class Agent:
                 else:
                     self.last_context_tokens = self.estimate_context_tokens()
                 self.usage_total = _usage_sum(self.usage_total, step_usage)
+                if self._budget_exceeded():
+                    status = "budget_exceeded"
+                    self._log(
+                        "budget.exceeded",
+                        {
+                            "max_tokens": self.max_tokens,
+                            "max_cost_usd": self.max_cost_usd,
+                            "usage": self.usage_total.to_dict(),
+                        },
+                    )
+                    self._emit(
+                        "budget_exceeded",
+                        max_tokens=self.max_tokens,
+                        max_cost_usd=self.max_cost_usd,
+                        usage=self.usage_total.to_dict(),
+                    )
+                    break
                 if not calls:
                     break
                 for call in calls:
+                    if self._ledger_failed:
+                        self.messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call.id,
+                                "content": "aborted: session ledger failure",
+                            }
+                        )
+                        continue
                     tool_calls += 1
                     self._log(
                         "tool.call",
                         {"id": call.id, "name": call.name, "arguments": call.arguments},
                     )
+                    if self._ledger_failed:
+                        self.messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call.id,
+                                "content": "aborted: session ledger failure",
+                            }
+                        )
+                        continue
                     self._emit(
                         "tool_call",
                         id=call.id,
@@ -408,6 +483,9 @@ class Agent:
                             "content": result.content,
                         }
                     )
+                if self._ledger_failed:
+                    status = "unverified"
+                    break
                 if steps >= self.max_steps:
                     status = "max_steps"
         except asyncio.CancelledError:
@@ -421,6 +499,8 @@ class Agent:
             self._log("error", {"code": exc.code, "message": exc.message})
             self._emit("error", code=exc.code, message=exc.message)
             raise
+        if self._ledger_failed:
+            status = "unverified"
         self._log(
             "turn.end",
             {

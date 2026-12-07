@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -221,8 +222,6 @@ def default_policy() -> Policy:
                 "format *",
                 "diskpart*",
                 "shutdown*",
-                "*|*sh*",
-                "*|*bash*",
             ],
             "hard_deny",
             "critical",
@@ -319,6 +318,114 @@ def write_default_policy(path: Path) -> None:
     atomic_write_json(path, default_policy().to_dict())
 
 
+# ---- structured command inspection -----------------------------------------
+#
+# The glob rules above are a first line of defence, but `git` accepts global
+# options before the subcommand (`git -C repo push -f`) and a `+refspec` forces
+# a push without any `--force` flag. The helpers below normalize the command and
+# add structure-aware hard denies that globs cannot express.
+
+_GIT_GLOBAL_WITH_VALUE = frozenset(
+    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--exec-path"}
+)
+_GIT_GLOBAL_FLAGS = frozenset(
+    {"--no-pager", "--bare", "--literal-pathspecs", "--no-replace-objects", "-P", "--paginate"}
+)
+_SHELL_INTERPRETERS = frozenset(
+    {"sh", "bash", "dash", "zsh", "ksh", "pwsh", "powershell", "cmd", "cmd.exe"}
+)
+_SHELL_SCRIPT_FLAGS = frozenset({"-c", "/c", "-command", "--command"})
+
+
+def _command_tokens(resource: str) -> list[str] | None:
+    try:
+        return shlex.split(resource, posix=True)
+    except ValueError:
+        return None
+
+
+def _normalize_git(tokens: list[str]) -> list[str]:
+    """Drop `git` global options so `git -C repo push -f` reads as `git push -f`."""
+
+    if not tokens or tokens[0] != "git":
+        return tokens
+    out = ["git"]
+    index = 1
+    while index < len(tokens):
+        token = tokens[index]
+        if token in _GIT_GLOBAL_WITH_VALUE:
+            index += 2
+            continue
+        if token in _GIT_GLOBAL_FLAGS:
+            index += 1
+            continue
+        if any(
+            token.startswith(prefix + "=")
+            for prefix in ("--git-dir", "--work-tree", "--namespace", "--config-env")
+        ):
+            index += 1
+            continue
+        out.extend(tokens[index:])
+        break
+    return out
+
+
+def _short_flags(args: list[str]) -> set[str]:
+    flags: set[str] = set()
+    for arg in args:
+        if arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
+            flags.update(arg[1:])
+    return flags
+
+
+def _git_destructive(tokens: list[str]) -> tuple[str, str] | None:
+    """Structure-aware hard deny for history rewrites and remote deletion."""
+
+    if len(tokens) < 2 or tokens[0] != "git":
+        return None
+    rest = tokens[1:]
+    sub = next((token for token in rest if not token.startswith("-")), None)
+    if sub is None:
+        return None
+    args = rest[rest.index(sub) + 1 :]
+    if sub == "push":
+        forced = any(
+            arg in {"-f", "--force", "--mirror", "--delete", "--prune"}
+            or arg.startswith("--force-with-lease")
+            or arg.startswith("--force-if-includes")
+            or (arg.startswith("+") and len(arg) > 1)
+            for arg in args
+        )
+        if forced:
+            return ("git-force-push", "history rewrite or remote deletion")
+    if sub == "reset" and "--hard" in args:
+        return ("git-reset-hard", "discards working-tree changes")
+    if sub == "clean" and ("f" in _short_flags(args) or "--force" in args):
+        return ("git-clean-force", "deletes untracked files")
+    if sub == "branch" and ("D" in _short_flags(args) or "--delete" in args):
+        return ("git-branch-delete", "deletes a branch")
+    if sub == "checkout" and ("f" in _short_flags(args) or "--force" in args):
+        return ("git-checkout-force", "discards local changes")
+    if sub == "filter-branch":
+        return ("git-filter-branch", "history rewrite")
+    return None
+
+
+def _shell_pipe_injection(tokens: list[str]) -> bool:
+    """True when a shell interpreter is asked to run a piped/downloaded script."""
+
+    if not tokens:
+        return False
+    name = Path(tokens[0]).name.lower()
+    if name not in _SHELL_INTERPRETERS:
+        return False
+    for index, token in enumerate(tokens[1:], start=1):
+        if token.lower() in _SHELL_SCRIPT_FLAGS:
+            script = " ".join(tokens[index + 1 :])
+            return "|" in script or "curl" in script or "wget" in script
+    return False
+
+
 class PolicyEngine:
     def __init__(self, policy: Policy, *, root: Path | None = None):
         self.policy = policy
@@ -329,7 +436,29 @@ class PolicyEngine:
 
     def decide(self, action: str, resource: str) -> Decision:
         normalized = resource.replace("\\", "/")
-        matched = self.matching_rules(action, normalized)
+        match_resource = normalized
+        structured: tuple[str, str] | None = None
+        if action.lower() in {"shell", "git"}:
+            tokens = _command_tokens(normalized)
+            if tokens:
+                tokens = _normalize_git(tokens)
+                match_resource = shlex.join(tokens)
+                if _shell_pipe_injection(tokens):
+                    structured = ("shell-pipe-injection", "remote code through a shell pipe")
+                else:
+                    structured = _git_destructive(tokens)
+        matched = self.matching_rules(action, match_resource)
+        if structured is not None:
+            rule_id, reason = structured
+            return Decision(
+                action=action,
+                resource=normalized,
+                effect="hard_deny",
+                risk="critical",
+                rule_id=rule_id,
+                reason=reason,
+                matched_rules=tuple(item.id for item in matched),
+            )
         hard = [rule for rule in matched if rule.effect == "hard_deny"]
         if hard:
             rule = hard[-1]

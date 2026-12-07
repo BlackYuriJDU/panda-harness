@@ -187,6 +187,35 @@ class LoggingSettings(BaseModel):
     log_tasks: bool = True
 
 
+class MCPServerSettings(BaseModel):
+    """One external MCP server (stdio). `read_only` is advisory, never a grant."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    command: list[str] = Field(min_length=1)
+    env: dict[str, str] = Field(default_factory=dict)
+    timeout_seconds: float = Field(default=30.0, ge=1, le=600)
+    read_only: bool = False
+
+
+class MCPSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    servers: dict[str, MCPServerSettings] = Field(default_factory=dict)
+
+    @field_validator("servers")
+    @classmethod
+    def _server_names_are_tool_safe(
+        cls, value: dict[str, MCPServerSettings]
+    ) -> dict[str, MCPServerSettings]:
+        for name in value:
+            if not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name):
+                raise ValueError(
+                    f"invalid MCP server name {name!r}: use lowercase letters, digits and '-'"
+                )
+        return value
+
+
 class PandaConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -194,11 +223,13 @@ class PandaConfig(BaseModel):
     model: str = DEFAULT_MODEL
     provider: ProviderSettings = Field(default_factory=ProviderSettings)
     validator: str = DEFAULT_VALIDATOR
+    auto_validate: bool = True
     node: str = "node"
     node_min_major: int = Field(default=20, ge=0, le=99)
     opencode: OpencodeSettings = Field(default_factory=OpencodeSettings)
     timeouts: TimeoutSettings = Field(default_factory=TimeoutSettings)
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
+    mcp: MCPSettings = Field(default_factory=MCPSettings)
     instructions: str = DEFAULT_INSTRUCTIONS
     created_with: str = __version__
 
