@@ -430,7 +430,9 @@ def test_context_trimming_keeps_tool_results_paired(workspace) -> None:
             "function": {"name": "status", "arguments": "{}"},
         }
         agent.messages.append({"role": "assistant", "content": "", "tool_calls": [call]})
-        agent.messages.append({"role": "tool", "tool_call_id": f"call_{index}", "content": "z" * 1_000})
+        agent.messages.append(
+            {"role": "tool", "tool_call_id": f"call_{index}", "content": "z" * 1_000}
+        )
         agent.messages.append({"role": "user", "content": "u" * 1_000 + str(index)})
     asyncio.run(agent.run_turn("latest"))
     open_calls: set[str] = set()
