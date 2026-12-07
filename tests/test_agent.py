@@ -414,3 +414,33 @@ def test_context_trimming_pins_first_user_goal(workspace) -> None:
     assert agent.messages[0]["role"] == "system"
     assert agent.messages[1] == goal
     assert len(agent.messages) < 62
+
+
+def test_context_trimming_keeps_tool_results_paired(workspace) -> None:
+    agent, _, _ = make_agent(
+        workspace,
+        [[TextDelta("ok"), DoneEvent(finish_reason="stop")]],
+        context_window=1_000,
+    )
+    agent.messages.append({"role": "user", "content": "GOAL"})
+    for index in range(10):
+        call = {
+            "id": f"call_{index}",
+            "type": "function",
+            "function": {"name": "status", "arguments": "{}"},
+        }
+        agent.messages.append({"role": "assistant", "content": "", "tool_calls": [call]})
+        agent.messages.append({"role": "tool", "tool_call_id": f"call_{index}", "content": "z" * 1_000})
+        agent.messages.append({"role": "user", "content": "u" * 1_000 + str(index)})
+    asyncio.run(agent.run_turn("latest"))
+    open_calls: set[str] = set()
+    for message in agent.messages:
+        if message.get("role") == "assistant" and message.get("tool_calls"):
+            assert not open_calls, "tool_calls anterior sem todos os tool results"
+            open_calls = {call["id"] for call in message["tool_calls"]}
+        elif message.get("role") == "tool":
+            assert message["tool_call_id"] in open_calls
+            open_calls.discard(message["tool_call_id"])
+        else:
+            assert not open_calls, "tool_calls sem tool results antes de mensagem comum"
+    assert not open_calls
