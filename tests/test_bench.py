@@ -9,6 +9,7 @@ import pytest
 from typer.testing import CliRunner
 
 from panda_cli.main import app
+from panda_core.bench import (
     baseline_payload,
     BASELINE_SCHEMA,
     BUILTIN_CASES,
@@ -19,7 +20,6 @@ from panda_cli.main import app
     run_bench,
     run_case,
 )
-from panda_core.bench import (
 from panda_core.init import initialize_workspace
 from panda_core.workspace import Workspace
 
