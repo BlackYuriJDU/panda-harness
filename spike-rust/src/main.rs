@@ -4,6 +4,7 @@
 mod policy;
 mod provider;
 mod session;
+mod shadow_tools;
 mod tools;
 
 use clap::Parser;
@@ -41,11 +42,40 @@ struct Cli {
     /// R3 shadow mode: decide a Python policy corpus and print the diff.
     #[arg(long)]
     shadow_policy: Option<PathBuf>,
+    /// R3 shadow mode: run read_file/list_files over the Python fixture.
+    #[arg(long)]
+    shadow_tools: Option<PathBuf>,
 }
 
 fn main() {
     let started = Instant::now();
     let cli = Cli::parse();
+    if let Some(directory) = cli.shadow_tools.clone() {
+        match shadow_tools::shadow_tools(&directory) {
+            Ok(shadow) => {
+                let ok = shadow.mismatches.is_empty();
+                if !ok {
+                    for mismatch in &shadow.mismatches {
+                        eprintln!("mismatch: {mismatch}");
+                    }
+                }
+                let payload = json!({
+                    "ok": ok,
+                    "mismatches": shadow.mismatches,
+                    "results": shadow.results,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into())
+                );
+                std::process::exit(if ok { 0 } else { 4 });
+            }
+            Err(error) => {
+                eprintln!("tools shadow failed: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
     if let Some(directory) = cli.shadow_policy.clone() {
         match policy::shadow_policy(&directory) {
             Ok(shadow) => {

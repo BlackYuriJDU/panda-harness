@@ -4,7 +4,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from panda_core.shadow import SHADOW_SESSION_ID, build_shadow_policy, build_shadow_session
+from panda_core.shadow import (
+    SHADOW_SESSION_ID,
+    SHADOW_TOOLS_CASES,
+    build_shadow_policy,
+    build_shadow_session,
+    build_shadow_tools,
+)
 
 
 def test_shadow_session_is_deterministic(tmp_path: Path) -> None:
@@ -35,3 +41,29 @@ def test_policy_shadow_corpus_is_deterministic(tmp_path: Path) -> None:
     assert rows[("git", "push --force")]["effect"] == "hard_deny"
     assert rows[("release", "publish")]["effect"] == "hard_deny"
     assert rows[("tool", "panda_validate")]["allowed"] is True
+
+def test_tools_shadow_corpus_is_deterministic(tmp_path: Path) -> None:
+    built = build_shadow_tools(tmp_path / "tools")
+    expected = built["expected"]
+    assert len(expected) == len(SHADOW_TOOLS_CASES)
+    full = expected[0]
+    assert full["ok"] is True
+    assert "corpus/studies/a.md:1-4 of 4 lines" in full["content"]
+    assert "    1  # A" in full["content"]
+    window = expected[1]
+    assert "corpus/studies/a.md:2-3 of 4 lines" in window["content"]
+    missing = expected[2]
+    assert missing["ok"] is False
+    assert "file not found: missing.md" in missing["content"]
+    traversal = expected[3]
+    assert traversal["ok"] is False
+    assert "path escapes the workspace" in traversal["content"]
+    listing = expected[4]
+    assert listing["ok"] is True
+    assert listing["data"]["entries"] == ["corpus/studies/a.md", "corpus/studies/b.md"]
+    root_md = expected[5]
+    assert root_md["data"]["entries"] == ["README.md"]
+    bad_pattern = expected[6]
+    assert bad_pattern["ok"] is False
+    assert "pattern must be relative" in bad_pattern["content"]
+    assert built["expected"] == build_shadow_tools(tmp_path / "tools2")["expected"]

@@ -137,7 +137,9 @@ fn class_match(pattern: &[char], start: usize, value: Option<char>) -> Option<(b
     let mut first = true;
     while index < pattern.len() {
         if pattern[index] == ']' && !first {
-            let value = value?;
+            if value.is_none() {
+                return None;
+            }
             return Some((matched != negate, index + 1));
         }
         first = false;

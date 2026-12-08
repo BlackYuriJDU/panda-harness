@@ -189,3 +189,26 @@ jobs:
           assert rust_side["decisions"] == python_side, (rust_side["decisions"], python_side)
           print("shadow policy parity:", {"cases": len(python_side)})
           PY
+
+      - name: Shadow diff (tools layer)
+        run: |
+          set -o pipefail
+          python scripts/shadow_tools.py --out "$RUNNER_TEMP/tools" > "$RUNNER_TEMP/tools_python.json"
+          ./spike-rust/target/release/panda-spike --shadow-tools "$RUNNER_TEMP/tools" | tee "$RUNNER_TEMP/tools_rust.json"
+          python - <<'PY'
+          import json, os, pathlib
+          python_side = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "tools_python.json").read_text())["expected"]
+          rust_side = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "tools_rust.json").read_text())
+          assert rust_side["ok"] is True, rust_side["mismatches"]
+          assert len(rust_side["results"]) == len(python_side), (len(rust_side["results"]), len(python_side))
+          def as_json(text):
+              try:
+                  return json.loads(text)
+              except Exception:
+                  return text
+          for index, (rust, python_row) in enumerate(zip(rust_side["results"], python_side)):
+              assert rust["ok"] == python_row["ok"], (index, rust, python_row)
+              assert rust["data"] == python_row["data"], (index, rust, python_row)
+              assert as_json(rust["content"]) == as_json(python_row["content"]), (index, rust, python_row)
+          print("shadow tools parity:", {"cases": len(python_side)})
+          PY
