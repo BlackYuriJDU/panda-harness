@@ -1,6 +1,7 @@
 //! R2 spike: a Rust process that completes the same scripted turn as the Python
 //! `tool-loop` bench case and reports boot, RSS, wall time and chain verification.
 
+mod agent_shadow;
 mod policy;
 mod provider;
 mod provider_shadow;
@@ -49,11 +50,38 @@ struct Cli {
     /// R3 shadow mode: parse the Python provider stream and print the diff.
     #[arg(long)]
     shadow_provider: Option<PathBuf>,
+    /// R3 shadow mode: run canonical trim and budget cases.
+    #[arg(long)]
+    shadow_agent: Option<PathBuf>,
 }
 
 fn main() {
     let started = Instant::now();
     let cli = Cli::parse();
+    if let Some(directory) = cli.shadow_agent.clone() {
+        match agent_shadow::shadow_agent(&directory) {
+            Ok(shadow) => {
+                let ok = shadow.mismatches.is_empty();
+                if !ok {
+                    for mismatch in &shadow.mismatches {
+                        eprintln!("mismatch: {mismatch}");
+                    }
+                }
+                let payload = json!({
+                    "ok": ok,
+                    "mismatches": shadow.mismatches,
+                    "trims": shadow.trims,
+                    "budgets": shadow.budgets,
+                });
+                println!("{}", serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into()));
+                std::process::exit(if ok { 0 } else { 4 });
+            }
+            Err(error) => {
+                eprintln!("agent shadow failed: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
     if let Some(directory) = cli.shadow_provider.clone() {
         match provider_shadow::shadow_provider(&directory) {
             Ok(shadow) => {
