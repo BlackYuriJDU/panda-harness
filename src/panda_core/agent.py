@@ -301,10 +301,6 @@ class Agent:
             return self.usage_total.cost_usd >= self.max_cost_usd
         return False
     # ---- context ----
-    def _context_budget_chars(self) -> int:
-        # Conservative chars-per-token (4) with 10% headroom for tool payloads.
-        return max(4_000, int(self.context_window * 4 * 0.9))
-
     def estimate_context_tokens(self) -> int:
         return max(0, _messages_chars(self.messages) // 4)
 
