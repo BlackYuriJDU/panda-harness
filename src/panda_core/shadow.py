@@ -414,7 +414,7 @@ def _trim_conversation() -> list[dict[str, Any]]:
                 ],
             }
         )
-        messages.append({"role": "tool", "tool_call_id": f"c{index}", "content": "x" * 1200})
+        messages.append({"role": "tool", "tool_call_id": f"c{index}", "content": "x" * 4000})
     messages.append({"role": "user", "content": "latest request"})
     return messages
 

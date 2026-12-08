@@ -203,7 +203,7 @@ mod tests {
             messages.push(json!({
                 "role": "tool",
                 "tool_call_id": format!("c{index}"),
-                "content": "x".repeat(1200),
+                "content": "x".repeat(4000),
             }));
         }
         messages.push(json!({"role": "user", "content": "latest request"}));
