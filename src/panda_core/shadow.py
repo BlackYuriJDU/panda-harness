@@ -10,10 +10,10 @@ from __future__ import annotations
 
 import asyncio
 import json
-
-import httpx
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 from panda_core.config import ProviderSettings
 from panda_core.init import initialize_workspace
@@ -241,11 +241,48 @@ def build_shadow_tools(root: Path) -> dict[str, Any]:
 
 
 SHADOW_PROVIDER_CHUNKS: tuple[dict[str, Any], ...] = (
-    {"model": "opencode-go/shadow", "choices": [{"delta": {"role": "assistant", "content": "Hel"}}]},
+    {
+        "model": "opencode-go/shadow",
+        "choices": [{"delta": {"role": "assistant", "content": "Hel"}}],
+    },
     {"choices": [{"delta": {"content": "lo"}}]},
-    {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "session_note", "arguments": '{"mes'}}]}}]},
-    {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": 'sage":"shadow"}'}}]}}]},
-    {"choices": [{"delta": {}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "prompt_tokens_details": {"cached_tokens": 3}, "cache_creation_input_tokens": 2, "cost": 0.001}},
+    {
+        "choices": [
+            {
+                "delta": {
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": "call_1",
+                            "function": {"name": "session_note", "arguments": '{"mes'},
+                        }
+                    ]
+                }
+            }
+        ]
+    },
+    {
+        "choices": [
+            {
+                "delta": {
+                    "tool_calls": [
+                        {"index": 0, "function": {"arguments": 'sage":"shadow"}'}
+                    ]
+                }
+            }
+        ]
+    },
+    {
+        "choices": [{"delta": {}, "finish_reason": "tool_calls"}],
+        "usage": {
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "total_tokens": 15,
+            "prompt_tokens_details": {"cached_tokens": 3},
+            "cache_creation_input_tokens": 2,
+            "cost": 0.001,
+        },
+    },
     {"choices": [{"delta": {}}]},
 )
 
