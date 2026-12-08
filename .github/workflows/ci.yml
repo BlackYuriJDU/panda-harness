@@ -71,3 +71,204 @@ jobs:
         with:
           name: dist
           path: dist/
+
+  clean-room:
+    name: Clean-room setup
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Build wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --wheel
+
+      - name: Install into a clean venv
+        run: |
+          python -m venv "$RUNNER_TEMP/clean"
+          "$RUNNER_TEMP/clean/bin/pip" install --upgrade pip
+          "$RUNNER_TEMP/clean/bin/pip" install dist/*.whl
+
+      - name: First run from an empty directory
+        run: |
+          mkdir -p "$RUNNER_TEMP/corpus"
+          "$RUNNER_TEMP/clean/bin/panda" setup --root "$RUNNER_TEMP/corpus" --no-input --json | tee "$RUNNER_TEMP/setup.json"
+          "$RUNNER_TEMP/clean/bin/panda" doctor --root "$RUNNER_TEMP/corpus" --json | tee "$RUNNER_TEMP/doctor.json"
+          python - <<'PY'
+          import json, os, pathlib
+          setup = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "setup.json").read_text())
+          doctor = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "doctor.json").read_text())
+          assert setup["ok"] is True, setup
+          assert doctor["ok"] is True, doctor
+          print("clean-room:", {"model": setup["model"], "auth": setup["auth_source"], "checks": doctor["summary"]})
+          PY
+
+  rust-spike:
+    name: Rust spike (R2)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Toolchain
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Test
+        working-directory: spike-rust
+        run: cargo test --release
+
+      - name: Build
+        working-directory: spike-rust
+        run: cargo build --release
+
+      - name: Run spike and Python bench side by side
+        run: |
+          mkdir -p "$RUNNER_TEMP/spike"
+          ./spike-rust/target/release/panda-spike --root "$RUNNER_TEMP/spike" --json | tee "$RUNNER_TEMP/rust.json"
+          python -m pip install -e .
+          panda bench --case tool-loop --json | tee "$RUNNER_TEMP/python.json"
+          python - <<'PY'
+          import json, os, pathlib
+          rust = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "rust.json").read_text())
+          bench = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "python.json").read_text())
+          case = bench["cases"][0]
+          assert rust["verify_ok"] is True, rust
+          assert rust["status"] == case["status"] == "completed", (rust, case)
+          assert rust["steps"] == case["steps"] == 3, (rust, case)
+          assert rust["tool_calls"] == case["tool_calls"] == 2, (rust, case)
+          print("parity:", {
+              "rust": {key: rust[key] for key in ("boot_ms", "rss_mb", "wall_ms", "steps", "tool_calls")},
+              "python": {key: case[key] for key in ("steps", "tool_calls", "prompt_tokens")},
+          })
+          PY
+
+      - name: Shadow diff (session layer)
+        run: |
+          python scripts/shadow_session.py --out "$RUNNER_TEMP/shadow" > "$RUNNER_TEMP/shadow_python.json"
+          SESSION=$(python -c "import json,sys; print(json.load(open(sys.argv[1]))['session'])" "$RUNNER_TEMP/shadow_python.json")
+          ./spike-rust/target/release/panda-spike --shadow-session "$SESSION" > "$RUNNER_TEMP/shadow_rust.json"
+          python - <<'PY'
+          import json, os, pathlib
+          python_side = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "shadow_python.json").read_text())["normalized"]
+          rust_side = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "shadow_rust.json").read_text())
+          assert rust_side["ok"] is True, rust_side
+          assert rust_side["events"] == python_side["events"], (rust_side, python_side)
+          assert rust_side["event_types"] == python_side["event_types"], (rust_side, python_side)
+          print("shadow session parity:", {
+              "events": rust_side["events"],
+              "types": len(rust_side["event_types"]),
+          })
+          PY
+
+      - name: Shadow diff (policy layer)
+        run: |
+          set -o pipefail
+          python scripts/shadow_policy.py --out "$RUNNER_TEMP/policy" > "$RUNNER_TEMP/policy_python.json"
+          ./spike-rust/target/release/panda-spike --shadow-policy "$RUNNER_TEMP/policy" | tee "$RUNNER_TEMP/policy_rust.json"
+          python - <<'PY'
+          import json, os, pathlib
+          python_side = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "policy_python.json").read_text())["expected"]
+          rust_side = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "policy_rust.json").read_text())
+          assert rust_side["ok"] is True, rust_side["mismatches"]
+          assert rust_side["decisions"] == python_side, (rust_side["decisions"], python_side)
+          print("shadow policy parity:", {"cases": len(python_side)})
+          PY
+
+      - name: Shadow diff (tools layer)
+        run: |
+          set -o pipefail
+          python scripts/shadow_tools.py --out "$RUNNER_TEMP/tools" > "$RUNNER_TEMP/tools_python.json"
+          ./spike-rust/target/release/panda-spike --shadow-tools "$RUNNER_TEMP/tools" | tee "$RUNNER_TEMP/tools_rust.json"
+          python - <<'PY'
+          import json, os, pathlib
+          python_side = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "tools_python.json").read_text())["expected"]
+          rust_side = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "tools_rust.json").read_text())
+          assert rust_side["ok"] is True, rust_side["mismatches"]
+          assert len(rust_side["results"]) == len(python_side), (len(rust_side["results"]), len(python_side))
+          def as_json(text):
+              try:
+                  return json.loads(text)
+              except Exception:
+                  return text
+          for index, (rust, python_row) in enumerate(zip(rust_side["results"], python_side)):
+              assert rust["ok"] == python_row["ok"], (index, rust, python_row)
+              assert rust["data"] == python_row["data"], (index, rust, python_row)
+              assert as_json(rust["content"]) == as_json(python_row["content"]), (index, rust, python_row)
+          print("shadow tools parity:", {"cases": len(python_side)})
+          PY
+
+      - name: Shadow diff (provider layer)
+        run: |
+          set -o pipefail
+          python scripts/shadow_provider.py --out "$RUNNER_TEMP/provider" > "$RUNNER_TEMP/provider_python.json"
+          ./spike-rust/target/release/panda-spike --shadow-provider "$RUNNER_TEMP/provider" | tee "$RUNNER_TEMP/provider_rust.json"
+          python - <<'PY'
+          import json, os, pathlib
+          python_side = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "provider_python.json").read_text())["protocols"]
+          rust_side = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "provider_rust.json").read_text())
+          assert rust_side["ok"] is True, rust_side["mismatches"]
+          python_map = {item["name"]: item["expected"] for item in python_side}
+          rust_map = {item["name"]: item["events"] for item in rust_side["protocols"]}
+          assert sorted(python_map) == sorted(rust_map), (python_map, rust_map)
+          for name, expected in python_map.items():
+              assert rust_map[name] == expected, (name, rust_map[name], expected)
+          print("shadow provider parity:", {"protocols": len(python_map)})
+          PY
+
+      - name: Shadow diff (agent layer)
+        run: |
+          set -o pipefail
+          python scripts/shadow_agent.py --out "$RUNNER_TEMP/agent" > "$RUNNER_TEMP/agent_python.json"
+          ./spike-rust/target/release/panda-spike --shadow-agent "$RUNNER_TEMP/agent" | tee "$RUNNER_TEMP/agent_rust.json"
+          python - <<'PY'
+          import json, os, pathlib
+          python_expected = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "agent_python.json").read_text())["expected"]
+          rust_side = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "agent_rust.json").read_text())
+          assert rust_side["ok"] is True, rust_side["mismatches"]
+          assert rust_side["trims"] == python_expected["trim"], (rust_side["trims"], python_expected["trim"])
+          assert rust_side["budgets"] == python_expected["budget"], (rust_side["budgets"], python_expected["budget"])
+          print("shadow agent parity:", {"trim_cases": len(rust_side["trims"]), "budget_cases": len(rust_side["budgets"])})
+          PY
+
+      - name: Shadow diff (CLI contract)
+        run: |
+          set -o pipefail
+          python scripts/shadow_cli.py --out "$RUNNER_TEMP/cli" > "$RUNNER_TEMP/cli_python.json"
+          ./spike-rust/target/release/panda-spike --shadow-cli "$RUNNER_TEMP/cli" | tee "$RUNNER_TEMP/cli_rust.json"
+          PY_VERSION=$(panda version)
+          RUST_VERSION=$(./spike-rust/target/release/panda-spike --cli-version)
+          test "$PY_VERSION" = "$RUST_VERSION"
+          set +e
+          panda definitely-not-a-command > /dev/null 2>&1
+          PY_EXIT=$?
+          ./spike-rust/target/release/panda-spike --definitely-not-a-flag > /dev/null 2>&1
+          RUST_EXIT=$?
+          set -e
+          test "$PY_EXIT" = "2"
+          test "$RUST_EXIT" = "2"
+          python - <<'PY'
+          import json, os, pathlib
+          python_side = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "cli_python.json").read_text())["expected"]
+          rust_side = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "cli_rust.json").read_text())
+          assert rust_side["ok"] is True, rust_side["mismatches"]
+          assert python_side["version"]["exit"] == 0
+          assert python_side["usage_error"]["exit"] == 2
+          print("shadow cli parity:", {"version": rust_side["version"], "usage_exit": 2})
+          PY

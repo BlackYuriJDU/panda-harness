@@ -195,9 +195,12 @@ def test_generic_profile_fields_roundtrip(tmp_path: Path) -> None:
     )
     path = tmp_path / "config.json"
     path.write_text(config.model_dump_json(indent=2), encoding="utf-8")
-    loaded = load_config(path)
+    loaded = PandaConfig.model_validate_json(path.read_text(encoding="utf-8"))
     assert loaded == config
     assert loaded.provider.anthropic_base_url == "https://gateway.example"
+    # A workspace file cannot select the generic profile (TRUST-001).
+    with pytest.raises(ConfigError):
+        load_config(path)
 
 
 @pytest.mark.parametrize(

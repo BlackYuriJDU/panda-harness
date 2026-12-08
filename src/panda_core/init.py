@@ -32,6 +32,101 @@ from panda_core.policy import write_default_policy
 from panda_core.version import __version__
 from panda_core.workspace import CONFIG_DIR, CONFIG_FILE, POLICY_FILE, Workspace
 
+SCAFFOLD_VALIDATOR = """// Minimal validator scaffolded by `panda init --scaffold`.
+//
+// Contract: print one JSON report to stdout and exit 0 only when every check
+// passes. Replace the checks with the rules of your corpus; Panda treats this
+// report as authoritative and never reimplements them.
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+
+const root = process.cwd();
+const checks = [];
+const add = (name, ok, reason = "") =>
+  checks.push({ name, ok, skipped: false, reason, errors: ok ? [] : [reason], warnings: [] });
+
+const indexPath = join(root, "corpus", "studies", "INDEX.md");
+add("study", existsSync(indexPath), "corpus/studies/INDEX.md is missing");
+
+const readJsonl = (relative) => {
+  const path = join(root, relative);
+  if (!existsSync(path)) {
+    add(relative, true);
+    checks.at(-1).skipped = true;
+    checks.at(-1).reason = "not created yet";
+    return;
+  }
+  const lines = readFileSync(path, "utf8").split("\\n").filter((line) => line.trim());
+  const bad = [];
+  lines.forEach((line, index) => {
+    try {
+      JSON.parse(line);
+    } catch {
+      bad.push(index + 1);
+    }
+  });
+  add(relative, bad.length === 0, bad.length ? `invalid JSON on lines ${bad.join(", ")}` : "");
+};
+readJsonl("corpus/evidence/evidence.jsonl");
+
+const numbersPath = join(root, "corpus", "numbers.json");
+if (existsSync(numbersPath)) {
+  try {
+    const parsed = JSON.parse(readFileSync(numbersPath, "utf8"));
+    add("numbers", parsed !== null && typeof parsed === "object",
+        "numbers.json must be a list or object");
+  } catch {
+    add("numbers", false, "numbers.json is not valid JSON");
+  }
+} else {
+  add("numbers", true);
+  checks.at(-1).skipped = true;
+  checks.at(-1).reason = "not created yet";
+}
+
+add("claims", true);
+checks.at(-1).skipped = true;
+checks.at(-1).reason = "no claims yet";
+
+const ok = checks.every((check) => check.ok);
+const report = {
+  ok,
+  generated_at: new Date().toISOString(),
+  root,
+  release_mode: process.argv.includes("--release"),
+  checks,
+};
+console.log(JSON.stringify(report, null, 2));
+process.exit(ok ? 0 : 1);
+"""
+
+SCAFFOLD_INDEX = """# Registry de estudos
+
+| ID | Trilha | Status | Pergunta | Dados | Licença | Próximo passo |
+|---|---|---|---|---|---|---|
+
+> `panda init --scaffold` created this registry. Add one row per study and a
+> matching `corpus/studies/<study_id>.md` card before running `panda validate`.
+"""
+
+
+def _scaffold_corpus(root: Path, validator: str, *, result: InitResult, dry_run: bool) -> None:
+    """Create only what is missing; never overwrite an existing corpus file."""
+
+    _write_if_changed(root / validator, SCAFFOLD_VALIDATOR, result=result, force=False)
+    _write_if_changed(
+        root / "corpus" / "studies" / "INDEX.md",
+        SCAFFOLD_INDEX,
+        result=result,
+        force=False,
+    )
+    for relative in ("corpus/evidence", "corpus/claims"):
+        path = root / relative
+        existed = path.is_dir()
+        if not dry_run:
+            path.mkdir(parents=True, exist_ok=True)
+        (result.unchanged if existed else result.created).append(str(path))
+
 
 @dataclass
 class InitResult:
@@ -126,6 +221,7 @@ def initialize_workspace(
     *,
     model: str | None = None,
     validator: str | None = None,
+    scaffold: bool = False,
     allow_missing_validator: bool = False,
     force: bool = False,
     dry_run: bool = False,
@@ -157,12 +253,22 @@ def initialize_workspace(
     config.created_with = __version__
 
     validator_path = root / config.validator
-    if not validator_path.is_file() and not allow_missing_validator:
+    result = InitResult(root=root, dry_run=dry_run, config=config)
+    if dry_run:
+        result.warnings.append("dry run: no files were written")
+    if scaffold:
+        _scaffold_corpus(root, config.validator, result=result, dry_run=dry_run)
+    if (
+        not validator_path.is_file()
+        and not allow_missing_validator
+        and not (scaffold and dry_run)
+    ):
         raise ConfigError(
             f"validator not found: {validator_path}",
             hint=(
                 "run `panda init --root <corpus-root>` from a corpus that contains "
-                "corpus/validation/validate.mjs, or pass --allow-missing-validator"
+                "corpus/validation/validate.mjs, pass --scaffold to create one, "
+                "or pass --allow-missing-validator"
             ),
         )
 
@@ -174,9 +280,6 @@ def initialize_workspace(
     else:
         command = list(config.opencode.panda_command)
 
-    result = InitResult(root=root, dry_run=dry_run, config=config)
-    if dry_run:
-        result.warnings.append("dry run: no files were written")
     if not os.environ.get(config.provider.api_key_env) and not has_api_key(
         config.provider.name
     ):
@@ -241,7 +344,7 @@ def initialize_workspace(
     gitignore = config_dir / ".gitignore"
     if _merge_gitignore(
         gitignore,
-        ["sessions/", "backups/", "*.lock"],
+        ["sessions/", "backups/", "tool-results/", "*.lock"],
         dry_run=dry_run,
     ):
         action = "would update" if dry_run else "updated"

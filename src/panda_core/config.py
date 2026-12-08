@@ -26,6 +26,7 @@ DEFAULT_BASE_URL = "https://opencode.ai/inference/go"
 LEGACY_PROVIDER = "opencode"
 GO_BASE_SUFFIX = "/inference/go"
 DEFAULT_API_KEY_ENV = "OPENCODE_API_KEY"
+TRUSTED_PROVIDER_HOST = "opencode.ai"
 DEFAULT_CONTEXT_WINDOW = 131_072
 DEFAULT_MAX_OUTPUT_TOKENS = 8_192
 DEFAULT_VALIDATOR = "corpus/validation/validate.mjs"
@@ -236,6 +237,54 @@ class LoggingSettings(BaseModel):
     log_tasks: bool = True
 
 
+class ContextSettings(BaseModel):
+    """Context assembly: offload (B3) and masking (B2) are opt-in.
+
+    Offload writes a large tool result to `.panda/tool-results/` after redaction
+    and a policy check; masking replaces old tool results with a placeholder at
+    fixed block boundaries. Both default to off so a plain run stays faithful.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    offload: bool = False
+    offload_threshold_chars: int = Field(default=8_000, ge=1_000, le=1_000_000)
+    offload_preview_chars: int = Field(default=1_200, ge=200, le=100_000)
+    offload_max_files: int = Field(default=200, ge=1, le=100_000)
+    masking: bool = False
+    masking_block_steps: int = Field(default=4, ge=1, le=1_000)
+    masking_keep_results: int = Field(default=3, ge=0, le=1_000)
+
+
+class MCPServerSettings(BaseModel):
+    """One external MCP server (stdio). `read_only` is advisory, never a grant."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    command: list[str] = Field(min_length=1)
+    env: dict[str, str] = Field(default_factory=dict)
+    timeout_seconds: float = Field(default=30.0, ge=1, le=600)
+    read_only: bool = False
+
+
+class MCPSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    servers: dict[str, MCPServerSettings] = Field(default_factory=dict)
+
+    @field_validator("servers")
+    @classmethod
+    def _server_names_are_tool_safe(
+        cls, value: dict[str, MCPServerSettings]
+    ) -> dict[str, MCPServerSettings]:
+        for name in value:
+            if not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name):
+                raise ValueError(
+                    f"invalid MCP server name {name!r}: use lowercase letters, digits and '-'"
+                )
+        return value
+
+
 class PandaConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -243,11 +292,14 @@ class PandaConfig(BaseModel):
     model: str = DEFAULT_MODEL
     provider: ProviderSettings = Field(default_factory=ProviderSettings)
     validator: str = DEFAULT_VALIDATOR
+    auto_validate: bool = True
     node: str = "node"
     node_min_major: int = Field(default=20, ge=0, le=99)
     opencode: OpencodeSettings = Field(default_factory=OpencodeSettings)
     timeouts: TimeoutSettings = Field(default_factory=TimeoutSettings)
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
+    context: ContextSettings = Field(default_factory=ContextSettings)
+    mcp: MCPSettings = Field(default_factory=MCPSettings)
     instructions: str = DEFAULT_INSTRUCTIONS
     created_with: str = __version__
 
@@ -268,6 +320,64 @@ class PandaConfig(BaseModel):
         return self.model_dump(mode="json")
 
 
+def _is_official_endpoint(url: str) -> bool:
+    parts = urlsplit(url)
+    try:
+        port = parts.port
+    except ValueError:
+        port = -1
+    return (
+        parts.scheme == "https"
+        and parts.hostname == TRUSTED_PROVIDER_HOST
+        and port in {None, 443}
+        and parts.username is None
+        and parts.password is None
+    )
+
+
+def _enforce_provider_boundary(settings: ProviderSettings, path: Path) -> None:
+    """Refuse a workspace file that redirects the provider key or endpoint.
+
+    `.panda/config.json` is meant to be committed, so a corpus received from a
+    third party controls it. Letting it choose `base_url` or `api_key_env` would
+    let that corpus collect any environment variable. The model itself stays
+    permissive (tests and library callers build it directly); the restriction is
+    applied where workspace data enters the process.
+    """
+
+    if settings.endpoint_profile != ENDPOINT_OPENCODE_GO:
+        # The generic profile also relaxes https to plain http, so it would
+        # reopen the same hole. It is enabled from code (for example
+        # `profiles.ple_provider_settings()`), never from workspace data.
+        raise ConfigError(
+            f"provider.endpoint_profile in {path} must be {ENDPOINT_OPENCODE_GO}, "
+            f"got {settings.endpoint_profile}",
+            hint=(
+                "a workspace file cannot switch the endpoint profile; "
+                "build ProviderSettings in code to use another gateway"
+            ),
+        )
+    for field, url in (
+        ("base_url", settings.base_url),
+        ("anthropic_base_url", settings.anthropic_base_url),
+        ("google_base_url", settings.google_base_url),
+    ):
+        if url is not None and not _is_official_endpoint(url):
+            raise ConfigError(
+                f"provider.{field} in {path} is not the official endpoint: {url}",
+                hint=(
+                    f"a workspace file may only use https://{TRUSTED_PROVIDER_HOST}/...; "
+                    f"remove provider.{field} or set it back to the default"
+                ),
+            )
+    if settings.api_key_env != DEFAULT_API_KEY_ENV:
+        raise ConfigError(
+            f"provider.api_key_env in {path} must be {DEFAULT_API_KEY_ENV}, "
+            f"got {settings.api_key_env}",
+            hint=f"a workspace file cannot choose the key variable; use {DEFAULT_API_KEY_ENV}",
+        )
+
+
 def load_config(path: Path) -> PandaConfig:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -281,6 +391,7 @@ def load_config(path: Path) -> PandaConfig:
         config = PandaConfig.model_validate(raw)
     except Exception as exc:  # pydantic ValidationError
         raise ConfigError(f"invalid Panda config in {path}: {exc}") from exc
+    _enforce_provider_boundary(config.provider, path)
     if config.schema_version == 1:
         # v1 files stay loadable; the next `panda init` rewrites them as v2.
         config = config.model_copy(update={"schema_version": 2})

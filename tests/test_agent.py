@@ -40,6 +40,8 @@ def make_agent(
     max_steps: int = 4,
     private: bool = False,
     context_window: int | None = None,
+    max_tokens: int | None = None,
+    max_cost_usd: float | None = None,
 ) -> tuple[Agent, SessionLog, FakeProvider]:
     session = SessionLog.create(workspace.sessions_dir, label="agent-test")
     policy, _ = load_policy_or_default(workspace.policy_path)
@@ -59,6 +61,8 @@ def make_agent(
         approver=approver,
         private=private,
         context_window=context_window,
+        max_tokens=max_tokens,
+        max_cost_usd=max_cost_usd,
     )
     return agent, session, provider
 
@@ -254,6 +258,43 @@ def test_usage_event_is_logged(workspace) -> None:
     assert payloads[-1]["usage"]["total_tokens"] == 12
 
 
+def test_token_budget_stops_the_loop(workspace) -> None:
+    agent, session, provider = make_agent(
+        workspace,
+        [
+            [
+                TextDelta("one"),
+                UsageEvent(usage=Usage(prompt_tokens=8, completion_tokens=4, total_tokens=12)),
+                DoneEvent(finish_reason="stop"),
+            ],
+            [TextDelta("two"), DoneEvent(finish_reason="stop")],
+        ],
+        max_tokens=10,
+    )
+    result = asyncio.run(agent.run_turn("go"))
+    assert result.status == "budget_exceeded"
+    assert len(provider.calls) == 1
+    assert "budget.exceeded" in event_types(session)
+
+
+def test_cost_budget_stops_the_loop(workspace) -> None:
+    agent, _, provider = make_agent(
+        workspace,
+        [
+            [
+                TextDelta("one"),
+                UsageEvent(usage=Usage(total_tokens=1, cost_usd=0.05)),
+                DoneEvent(finish_reason="stop"),
+            ],
+            [TextDelta("two"), DoneEvent(finish_reason="stop")],
+        ],
+        max_cost_usd=0.01,
+    )
+    result = asyncio.run(agent.run_turn("go"))
+    assert result.status == "budget_exceeded"
+    assert len(provider.calls) == 1
+
+
 def test_provider_error_is_logged_and_reraised(workspace) -> None:
     agent, session, _ = make_agent(workspace, [[ProviderError("boom")]])
     with pytest.raises(ProviderError):
@@ -350,8 +391,20 @@ def test_trimming_never_drops_the_task_instruction(workspace) -> None:
     assert len(sent) < 63
 
 
-def test_trimming_elides_old_tool_results_before_dropping_messages(workspace) -> None:
-    agent, _, _ = make_agent(workspace, [[TextDelta("ok"), DoneEvent(finish_reason="stop")]])
+def test_trimming_elides_old_tool_results_before_dropping_messages() -> None:
+    # The in-memory trim serves headless runs; with a workspace the
+    # ContextAssembler masks and offloads instead (see test_context.py).
+    from panda_core.ledger import MemoryLedger
+
+    agent = Agent(
+        None,
+        FakeProvider([[TextDelta("ok"), DoneEvent(finish_reason="stop")]]),
+        EchoTools(),
+        session=MemoryLedger("s-elide"),
+        model="google-cloud/glm-5.2",
+        context_window=100_000,
+        system_prompt="You are an engineering agent.",
+    )
     agent.messages.append({"role": "user", "content": "TASK"})
     _fit_budget(agent, 2_500)
     agent.messages.append(
@@ -722,3 +775,94 @@ def test_memory_ledger_is_bounded() -> None:
     assert not ledger.is_closed()
     ledger.close()
     assert ledger.is_closed()
+
+def test_ledger_failure_marks_the_turn_unverified(workspace, monkeypatch) -> None:
+    from panda_core.errors import SessionIntegrityError
+
+    agent, session, _ = make_agent(
+        workspace, [[TextDelta("ok"), DoneEvent(finish_reason="stop")]]
+    )
+
+    def boom(*args, **kwargs):
+        raise SessionIntegrityError("probe: anchor mismatch")
+
+    monkeypatch.setattr(session, "append", boom)
+    result = asyncio.run(agent.run_turn("hi"))
+    assert result.status == "unverified"
+
+
+def test_approval_request_keeps_only_a_preview_digest(workspace) -> None:
+    target = workspace.root / "preprint" / "existing.md"
+    target.parent.mkdir()
+    target.write_text("line with marker-token-456", encoding="utf-8")
+    call = ToolCall(
+        id="call_7",
+        name="write_file",
+        arguments='{"path":"preprint/existing.md","content":"clean replacement"}',
+    )
+
+    async def allow(request: ApprovalRequest) -> bool:
+        return True
+
+    agent, session, _ = make_agent(
+        workspace,
+        [
+            [DoneEvent(finish_reason="tool_calls", tool_calls=(call,))],
+            [TextDelta("done"), DoneEvent(finish_reason="stop")],
+        ],
+        approver=allow,
+    )
+    asyncio.run(agent.run_turn("rewrite"))
+    requests = [event.data for event in session.events() if event.type == "approval.request"]
+    assert requests and requests[-1]["preview_sha256"]
+    assert "preview" not in requests[-1]
+    assert "marker-token-456" not in session.path.read_text(encoding="utf-8")
+
+
+def test_context_trimming_pins_first_user_goal(workspace) -> None:
+    agent, _, _ = make_agent(
+        workspace,
+        [[TextDelta("ok"), DoneEvent(finish_reason="stop")]],
+        context_window=1_000,
+    )
+    goal = {"role": "user", "content": "GOAL: never trim this message"}
+    agent.messages.append(goal)
+    for index in range(30):
+        agent.messages.append({"role": "assistant", "content": "x" * 1_000 + str(index)})
+        agent.messages.append({"role": "user", "content": "y" * 1_000 + str(index)})
+    asyncio.run(agent.run_turn("latest"))
+    assert agent.messages[0]["role"] == "system"
+    assert agent.messages[1] == goal
+    assert len(agent.messages) < 62
+
+
+def test_context_trimming_keeps_tool_results_paired(workspace) -> None:
+    agent, _, _ = make_agent(
+        workspace,
+        [[TextDelta("ok"), DoneEvent(finish_reason="stop")]],
+        context_window=1_000,
+    )
+    agent.messages.append({"role": "user", "content": "GOAL"})
+    for index in range(10):
+        call = {
+            "id": f"call_{index}",
+            "type": "function",
+            "function": {"name": "status", "arguments": "{}"},
+        }
+        agent.messages.append({"role": "assistant", "content": "", "tool_calls": [call]})
+        agent.messages.append(
+            {"role": "tool", "tool_call_id": f"call_{index}", "content": "z" * 1_000}
+        )
+        agent.messages.append({"role": "user", "content": "u" * 1_000 + str(index)})
+    asyncio.run(agent.run_turn("latest"))
+    open_calls: set[str] = set()
+    for message in agent.messages:
+        if message.get("role") == "assistant" and message.get("tool_calls"):
+            assert not open_calls, "tool_calls anterior sem todos os tool results"
+            open_calls = {call["id"] for call in message["tool_calls"]}
+        elif message.get("role") == "tool":
+            assert message["tool_call_id"] in open_calls
+            open_calls.discard(message["tool_call_id"])
+        else:
+            assert not open_calls, "tool_calls sem tool results antes de mensagem comum"
+    assert not open_calls

@@ -67,6 +67,32 @@ gateway (the PLE competition). Every change is opt-in; defaults are unchanged.
   whenever history is edited instead of appended (also on `set_model` and
   `set_active_study`). Before, trimming removed the instruction first.
 
+## [Unreleased]
+
+### Security
+
+- TRUST-001: a workspace `.panda/config.json` can no longer redirect the
+  provider. `provider.base_url` must be the official `https://opencode.ai/...`
+  endpoint and `provider.api_key_env` must be `OPENCODE_API_KEY`; anything else
+  is rejected with exit `2` before any request, so a third-party corpus cannot
+  collect an environment variable.
+  The same file cannot select `provider.endpoint_profile: generic` or point
+  `anthropic_base_url` / `google_base_url` elsewhere; the generic profile is
+  built in code.
+
+### Added
+
+- `panda bench`: offline benchmark of the harness (scripted provider, modeled
+  prompt cache, deterministic case metrics) with a versioned baseline in
+  `bench/baseline.json`. A regression exits `1`; `--update-baseline` rewrites
+  the file. No network, no API key, no corpus.
+- Canonical context assembly (`panda_core.context`): trim, offload and masking
+  live in one place and every step records `context.before`/`context.after` in
+  the ledger. Offload (B3) writes large tool results to `.panda/tool-results/`
+  after redaction and a policy check; masking (B2) is opt-in, keeps the last
+  results and only moves at block boundaries so the provider cache prefix stays
+  stable. Both default to off.
+
 ## [0.2.0a4] — 2026-10-30
 
 ### Fixed

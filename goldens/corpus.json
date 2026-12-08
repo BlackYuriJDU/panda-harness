@@ -1,0 +1,46 @@
+{
+  "claim": {
+    "frontmatter_keys": [
+      "claim_id",
+      "study_id",
+      "status",
+      "evidence_ids",
+      "number_ids"
+    ],
+    "ok": true,
+    "path": "corpus/claims/cl_golden.md"
+  },
+  "evidence": {
+    "lines": 1,
+    "ok": true,
+    "path": "corpus/evidence/evidence.jsonl",
+    "shape": {
+      "added_at": "str",
+      "evidence_id": "str",
+      "hash_of": "str",
+      "license": "str",
+      "lines": "str",
+      "quote": "str",
+      "quote_withheld": "bool",
+      "retrieved_at": "str",
+      "sha256": "str",
+      "source_path": "str",
+      "source_url": "str",
+      "status": "str",
+      "study_id": "str",
+      "track": "str"
+    }
+  },
+  "numbers": {
+    "ok": true,
+    "path": "corpus/numbers.json",
+    "shape": {
+      "evidence_id": "str",
+      "number_id": "str",
+      "study_id": "str",
+      "unit": "str",
+      "value": "int"
+    }
+  },
+  "schema": "panda.golden.v1"
+}

@@ -55,6 +55,8 @@ class ChatRuntime:
         approver: ApprovalCallback | None = None,
         on_event: EventCallback | None = None,
         label: str = "chat",
+        max_tokens: int | None = None,
+        max_cost_usd: float | None = None,
     ) -> None:
         self.workspace = workspace
         self.private = private
@@ -104,6 +106,8 @@ class ChatRuntime:
             approver=self._approve,
             on_event=on_event,
             private=private,
+            max_tokens=max_tokens,
+            max_cost_usd=max_cost_usd,
         )
         self.last_validation: dict[str, Any] | None = None
         self._models: list[ModelInfo] | None = None

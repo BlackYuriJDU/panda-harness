@@ -206,6 +206,11 @@ def init_command(
     validator: str | None = typer.Option(
         None, "--validator", help="Validator path relative to the root."
     ),
+    scaffold: bool = typer.Option(
+        False,
+        "--scaffold",
+        help="Create a minimal validator and studies/INDEX.md when they are missing.",
+    ),
     allow_missing_validator: bool = typer.Option(
         False, "--allow-missing-validator", help="Initialize even if the validator is absent."
     ),
@@ -232,6 +237,7 @@ def init_command(
         _root_value(root),
         model=model,
         validator=validator,
+        scaffold=scaffold,
         allow_missing_validator=allow_missing_validator,
         force=force,
         dry_run=dry_run,
@@ -244,6 +250,52 @@ def init_command(
     else:
         render.banner(__version__)
         render.init_panel(result)
+
+
+@app.command("setup")
+@handle
+def setup_command(
+    root: Path | None = typer.Option(None, "--root", "-r", help="Workspace root (default: cwd)."),
+    model: str | None = typer.Option(
+        None, "--model", help="Provider model id (opencode-go/<model>)."
+    ),
+    no_input: bool = typer.Option(False, "--no-input", help="Never prompt; use defaults."),
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+) -> None:
+    from panda_core.config import default_config, load_config
+    from panda_core.setup import run_setup
+
+    target = _root_value(root)
+    chosen = model
+    if chosen is None and not no_input:
+        default_model = default_config().model
+        config_path = target / ".panda" / "config.json"
+        if config_path.is_file():
+            with contextlib.suppress(ConfigError):
+                default_model = load_config(config_path).model
+        chosen = typer.prompt("Model", default=default_model)
+
+    ask_key = None
+    if not no_input:
+
+        def ask_key(env_name: str) -> str:
+            return typer.prompt(
+                f"{env_name} (empty to skip; run `panda auth set` later)",
+                default="",
+                hide_input=True,
+            )
+
+    result = run_setup(target, model=chosen, no_input=no_input, ask_key=ask_key)
+    if json_output:
+        render.print_json(result.to_dict())
+    else:
+        render.banner(__version__)
+        typer.echo(f"workspace: {result.root}")
+        typer.echo(f"model: {result.model}")
+        typer.echo(f"auth: {result.auth_source}")
+        render.doctor_report(result.doctor)
+    if not result.doctor.ok:
+        raise typer.Exit(code=1)
 
 
 @auth_app.command("set")
@@ -452,6 +504,12 @@ def run_command(
     max_steps: int = typer.Option(
         DEFAULT_MAX_STEPS, "--max-steps", min=1, max=200, help="Maximum model steps."
     ),
+    max_tokens: int | None = typer.Option(
+        None, "--max-tokens", min=1, help="Stop the run after this many total tokens."
+    ),
+    max_cost: float | None = typer.Option(
+        None, "--max-cost", min=0.000001, help="Stop the run after this many USD (if priced)."
+    ),
     timeout: int | None = typer.Option(None, "--timeout", help="Run timeout in seconds."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Print the plan; do not call the model."),
     quiet: bool = typer.Option(False, "--quiet", help="Do not print the session id."),
@@ -478,12 +536,17 @@ def run_command(
         "model": selected_model,
         "provider": workspace.config.provider.name,
         "max_steps": max_steps,
+        "max_tokens": max_tokens,
+        "max_cost_usd": max_cost,
         "cwd": str(workspace.root),
         "git": workspace.git_state(),
     }
 
     if dry_run:
-        runtime = _runtime(workspace, log, selected_model, max_steps, private, auto)
+        runtime = _runtime(
+            workspace, log, selected_model, max_steps, private, auto,
+            max_tokens=max_tokens, max_cost_usd=max_cost,
+        )
         log.append("run.plan", {**run_data, "tools": runtime.tools.names()})
         _close_quietly(log, "planned")
         typer.echo(f"model: {selected_model}")
@@ -513,7 +576,8 @@ def run_command(
 
     async def _execute() -> Any:
         runtime = _runtime(
-            workspace, log, selected_model, max_steps, private, auto, on_event=on_event
+            workspace, log, selected_model, max_steps, private, auto,
+            on_event=on_event, max_tokens=max_tokens, max_cost_usd=max_cost,
         )
         try:
             return await runtime.ask(task_text)
@@ -575,6 +639,8 @@ def _runtime(
     *,
     on_event: Any = None,
     approver: Any = None,
+    max_tokens: int | None = None,
+    max_cost_usd: float | None = None,
 ) -> ChatRuntime:
     from panda_cli.runtime import ChatRuntime
 
@@ -587,6 +653,8 @@ def _runtime(
         session=log,
         approver=approver,
         on_event=on_event,
+        max_tokens=max_tokens,
+        max_cost_usd=max_cost_usd,
     )
 
 
@@ -839,6 +907,80 @@ def _status(root: Path | None, *, json_output: bool) -> None:
         return
     render.banner(__version__)
     render.status_panel(info, last_summary)
+
+
+@app.command("bench")
+@handle
+def bench_command(
+    json_output: bool = typer.Option(False, "--json", help="Emit a JSON report."),
+    baseline: Path = typer.Option(
+        Path("bench/baseline.json"),
+        "--baseline",
+        help="Baseline file to compare against.",
+    ),
+    update_baseline: bool = typer.Option(
+        False, "--update-baseline", help="Rewrite the baseline from this run."
+    ),
+    tolerance: float = typer.Option(
+        0.0, "--tolerance", min=0.0, max=100.0, help="Allowed regression, in percent."
+    ),
+    case: str | None = typer.Option(None, "--case", help="Run one case by name."),
+) -> None:
+    import json
+
+    from panda_core.bench import (
+        BUILTIN_CASES,
+        Regression,
+        baseline_payload,
+        compare_baseline,
+        load_baseline,
+        run_bench,
+    )
+
+    selected = BUILTIN_CASES
+    if case is not None:
+        selected = tuple(item for item in BUILTIN_CASES if item.name == case)
+        if not selected:
+            names = ", ".join(item.name for item in BUILTIN_CASES)
+            raise UsageError(f"unknown bench case: {case}", hint=f"available: {names}")
+    results = run_bench(selected)
+    stored = load_baseline(baseline)
+    if update_baseline:
+        baseline.parent.mkdir(parents=True, exist_ok=True)
+        baseline.write_text(
+            json.dumps(baseline_payload(results), ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        stored = load_baseline(baseline)
+    regressions: list[Regression] = []
+    if not update_baseline and stored is not None:
+        regressions = compare_baseline(results, stored, tolerance)
+    payload = {
+        "ok": not regressions,
+        "baseline": str(baseline),
+        "baseline_exists": stored is not None,
+        "tolerance_pct": tolerance,
+        "cases": [item.to_dict() for item in results],
+        "regressions": [item.to_dict() for item in regressions],
+    }
+    if json_output:
+        render.print_json(payload)
+    else:
+        for item in results:
+            typer.echo(
+                f"{item.case:<14} {item.status:<10} steps={item.steps} "
+                f"tools={item.tool_calls} prompt={item.prompt_tokens} "
+                f"cache_read={item.cache_read_tokens} trims={item.trim_events} "
+                f"{item.duration_ms}ms"
+            )
+        if stored is None:
+            typer.echo(f"no baseline at {baseline}; --update-baseline writes one")
+        for item in regressions:
+            typer.echo(f"regression: {item.case} {item.metric} {item.baseline} -> {item.current}")
+        typer.echo("ok" if not regressions else "regressions found")
+    if regressions:
+        raise typer.Exit(code=1)
 
 
 @app.command("version")

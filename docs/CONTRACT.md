@@ -36,7 +36,7 @@ the action.
 | Python | 3.12 or newer |
 | Node.js | 20 or newer, only for the corpus validator |
 | OpenCode Go | `https://opencode.ai/inference/go` by default |
-| API key | `OPENCODE_API_KEY` (name configurable via `provider.api_key_env`) |
+| API key | `OPENCODE_API_KEY` (a workspace file cannot change the variable name) |
 | Git | optional, used for provenance metadata |
 | OpenCode CLI | **not required and not used** |
 
@@ -98,6 +98,19 @@ enabled legacy export both produce a warning line.
 
 `.panda/config.json` is validated with Pydantic (`extra="forbid"`). Defaults:
 
+**Workspace trust boundary.** `.panda/config.json` is meant to be committed, so a
+corpus received from a third party controls it. When the file is loaded, only the
+official provider is accepted: `provider.base_url` must be `https` on
+`opencode.ai` (default port, no credentials in the URL) and `provider.api_key_env`
+must be `OPENCODE_API_KEY`. `provider.endpoint_profile` must stay `opencode-go`,
+and `provider.anthropic_base_url` / `provider.google_base_url`, when set, follow the
+same rule as `base_url`. The `generic` profile (other gateways, plain http allowed)
+is enabled from code only, for example `panda_core.profiles.ple_provider_settings()`.
+Anything else is a configuration error (exit `2`) and
+no request is made, so a corpus cannot choose where the provider key is sent. The
+`ProviderSettings` model itself is unchanged; the restriction applies to workspace
+files only.
+
 | Key | Default |
 |---|---|
 | `schema_version` | `2` (v1 files still load and are rewritten as v2) |
@@ -126,6 +139,15 @@ enabled legacy export both produce a warning line.
 | `timeouts.run_seconds` | `null` (no limit) |
 | `logging.redact` | `true` |
 | `logging.log_tasks` | `true` |
+| `context.offload` | `false` (large tool results go to `.panda/tool-results/`) |
+| `context.offload_threshold_chars` | `8000` |
+| `context.offload_preview_chars` | `1200` |
+| `context.offload_max_files` | `200` (oldest files are pruned) |
+| `context.masking` | `false` (old tool results are replaced by a placeholder) |
+| `context.masking_block_steps` | `4` (masking only moves at block boundaries) |
+| `context.masking_keep_results` | `3` (most recent tool results stay intact) |
+| `auto_validate` | `true` (validate the corpus after every successful write) |
+| `mcp.servers` | `{}` (external stdio MCP servers; see below) |
 
 `validator` and `instructions` must be relative paths that stay inside the
 workspace. `model` must use the `provider/model` form and its provider must
@@ -165,6 +187,32 @@ PLE evaluator's environment (`MODEL_BASE_URL`, `MODEL_NAME`, `MODEL_API_KEY`,
 optional `ANTHROPIC_BASE_URL` and `GOOGLE_GEMINI_BASE_URL`). It is a library
 entry point; no CLI flag selects it.
 
+`mcp.servers.<name>` takes `command` (argv list), optional `env`, `timeout_seconds`
+(default 30) and `read_only` (advisory only). Each server's tools are registered as
+`mcp__<name>__<tool>` and every call is authorized as action `tool`, which defaults
+to `ask`: a `read_only` flag never grants access. Server processes inherit a
+credential-scrubbed environment, never the harness or provider secrets.
+
+### 3.3 Context assembly
+
+Trim, offload and masking run in one place (`panda_core.context.ContextAssembler`),
+in a fixed order, so they cannot invalidate each other's cache prefix silently.
+Every step records `context.before` and `context.after` in the ledger (messages,
+chars, tokens), plus `context.trim`, `context.offload` and
+`context.offload_skipped` when they apply.
+
+Offload is fail-closed: a tool result is written to `.panda/tool-results/` only
+after a successful redaction and only when the active policy allows the agent to
+read that path back; otherwise the result stays inline and the ledger says why.
+The written file is `0600` where the OS supports it, the directory is gitignored,
+and retention prunes the oldest files beyond `context.offload_max_files`.
+
+Masking replaces all but the last `masking_keep_results` tool results with a
+placeholder, and only at `masking_block_steps` boundaries: inside a block the
+prompt prefix stays byte-identical for the provider cache. It defaults to off and
+should only be enabled after the bench shows a lower cost per task without
+lowering completion.
+
 ## 4. Commands
 
 | Command | Behavior |
@@ -197,7 +245,8 @@ stderr; a consumer must use the exit code, not string matching.
 ### 4.1 `panda run` and `panda chat`
 
 ```text
-panda run "<task>" [--model M] [--max-steps N] [--timeout S] [--session ID]
+panda run "<task>" [--model M] [--max-steps N] [--max-tokens N] [--max-cost USD]
+                   [--timeout S] [--session ID]
                    [--auto] [--private] [--dry-run] [--json] [--quiet]
 panda chat [--model M] [--max-steps N] [--session ID] [--auto] [--private]
            [--plain]
@@ -207,6 +256,10 @@ panda chat [--model M] [--max-steps N] [--session ID] [--auto] [--private]
   the model call (exit `4` with a hint naming the environment variable).
 - A **turn** is one user message plus up to `--max-steps` model steps
   (default `24`) with tool calls in between.
+- `--max-tokens` and `--max-cost` stop the run with status `budget_exceeded` once
+  the accumulated usage passes the limit. The check runs after each step, so the
+  last call can overshoot by one step; cost only applies when the provider prices
+  the call (unknown pricing is never guessed).
 - `--auto` approves every `ask` decision for the process. Without a human at a
   prompt, `ask` is denied.
 - `--dry-run` records `run.plan`, prints model/provider/tools/session, closes the
@@ -234,6 +287,26 @@ Each row reports:
 The human table shows `callable` in green only when the key is present; otherwise
 it shows `callable, needs key` in amber. A supported protocol is a statement
 about the adapter, not a promise that a call will succeed.
+
+### 4.3 `panda bench`
+
+`panda bench [--json] [--baseline PATH] [--update-baseline] [--tolerance PCT] [--case NAME]`
+measures the harness itself, offline: a scripted provider drives the real agent
+loop and a modeled prompt cache (longest common prefix, four characters per
+token) turns the messages actually sent into usage numbers. It needs no API
+key, no network and no corpus: every case runs in a throwaway canonical
+workspace.
+
+The built-in cases are `single-turn`, `tool-loop` and `context-trim`. Gated
+metrics: steps, tool calls and failures, prompt and completion tokens, cache
+read/write tokens, trim events and ledger events. `duration_ms` is reported but
+never compared, and `cache_read_tokens` is the only metric where a bigger
+number is better.
+
+Without `--update-baseline`, the run compares against `bench/baseline.json`
+(`--baseline` overrides the path) with `--tolerance` percent per metric and
+exits `1` on a regression. `--update-baseline` rewrites the file from this run;
+the baseline is generated by a real run, never by hand.
 
 ## 5. Exit codes
 
@@ -304,17 +377,25 @@ REPL, headless `run`, and the MCP export.
 | Workspace | `workspace_info`, `read_file`, `list_files`, `grep` |
 | Validation | `validate`, `policy_check` |
 | Studies | `study_list`, `study_show` |
-| Evidence | `evidence_list`, `evidence_show` |
-| Claims | `claim_list`, `claim_show` |
-| Numbers | `number_list`, `number_show` |
+| Evidence | `evidence_list`, `evidence_show`, `evidence_add` |
+| Claims | `claim_list`, `claim_show`, `claim_add` |
+| Numbers | `number_list`, `number_show`, `number_add` |
 | Writes | `write_file`, `edit_file` (create/replace, exact-string edit) |
 | Process | `run_shell` (argv array, no shell, bounded timeout, `cwd` inside root) |
 | Provenance | `session_note` |
 
 Every path is resolved inside the workspace before use. Reads outside the
 workspace, secret paths, and traversal are refused by policy or by path
-resolution, not by prompt text. `write_file`, `edit_file`, and `run_shell` are
-the non-read-only tools and require a policy `allow` (or an approved `ask`).
+resolution, not by prompt text. `write_file`, `edit_file`, `run_shell`,
+`evidence_add`, `claim_add`, and `number_add` are the non-read-only tools and
+require a policy `allow` (or an approved `ask`).
+
+The write tools keep provenance honest by construction: `evidence_add` computes
+the `sha256` itself (from `source_path` when given, otherwise from the quote),
+copies the license from the study registry, withholds the quote when that
+license is restrictive or unknown, and refuses `status: verified`; `claim_add`
+only accepts evidence/number ids that already exist; `number_add` only accepts
+an evidence id that already exists.
 
 ## 8. Policy and approvals
 

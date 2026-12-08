@@ -1619,10 +1619,13 @@ class OpenCodeProvider:
             "stream": True,
         }
         if system_parts:
+            # One cache breakpoint at the end of the static prefix (tools +
+            # system) turns repeated turns into cache reads. OpenCode Go always
+            # gets it; a generic gateway only when `prompt_cache` is on.
             system_text = "\n\n".join(system_parts)
             payload["system"] = (
                 [{"type": "text", "text": system_text, "cache_control": dict(EPHEMERAL_CACHE)}]
-                if cache
+                if cache or not self.generic
                 else system_text
             )
         if tool_payload:

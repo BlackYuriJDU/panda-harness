@@ -1,0 +1,44 @@
+{
+  "schema": "panda.bench.baseline.v1",
+  "cases": {
+    "single-turn": {
+      "case": "single-turn",
+      "status": "completed",
+      "steps": 1,
+      "tool_calls": 0,
+      "tool_failures": 0,
+      "prompt_tokens": 3123,
+      "completion_tokens": 4,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 3123,
+      "trim_events": 0,
+      "ledger_events": 8
+    },
+    "tool-loop": {
+      "case": "tool-loop",
+      "status": "completed",
+      "steps": 3,
+      "tool_calls": 2,
+      "tool_failures": 0,
+      "prompt_tokens": 9633,
+      "completion_tokens": 20,
+      "cache_read_tokens": 2104,
+      "cache_write_tokens": 7529,
+      "trim_events": 0,
+      "ledger_events": 20
+    },
+    "context-trim": {
+      "case": "context-trim",
+      "status": "completed",
+      "steps": 4,
+      "tool_calls": 3,
+      "tool_failures": 0,
+      "prompt_tokens": 12504,
+      "completion_tokens": 29,
+      "cache_read_tokens": 9378,
+      "cache_write_tokens": 3126,
+      "trim_events": 3,
+      "ledger_events": 26
+    }
+  }
+}

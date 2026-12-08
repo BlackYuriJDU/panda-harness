@@ -18,8 +18,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from panda_core.context import ContextAssembler
 from panda_core.errors import PandaError, ProviderError
 from panda_core.limits import DEFAULT_MAX_STEPS
+from panda_core.policy import PolicyEngine, load_policy_or_default
 from panda_core.provider import (
     DoneEvent,
     OpenCodeProvider,
@@ -215,13 +217,25 @@ def _messages_chars(messages: list[dict[str, Any]]) -> int:
     return total
 
 
-def _tool_content(result: ToolResult) -> str | list[dict[str, Any]]:
-    """Tool message content; images travel as OpenAI-style data-URL parts."""
+def _policy_for(workspace: Workspace, tools: Toolset) -> PolicyEngine:
+    """The registry's policy when there is one, else the workspace's own."""
+
+    if isinstance(tools, ToolRegistry):
+        return tools.ctx.policy
+    policy, _ = load_policy_or_default(workspace.policy_path)
+    return PolicyEngine(policy, root=workspace.root)
+
+
+def _tool_content(result: ToolResult, text: str) -> str | list[dict[str, Any]]:
+    """Tool message content; images travel as OpenAI-style data-URL parts.
+
+    ``text`` is the prepared (possibly offloaded) form of ``result.content``.
+    """
 
     images = getattr(result, "images", None)
     if not images:
-        return result.content
-    parts: list[dict[str, Any]] = [{"type": "text", "text": result.content}]
+        return text
+    parts: list[dict[str, Any]] = [{"type": "text", "text": text}]
     for media_type, data in images:
         url = f"data:{media_type};base64,{data}"
         parts.append({"type": "image_url", "image_url": {"url": url}})
@@ -279,6 +293,8 @@ class Agent:
         freeze_tools: bool = False,
         effort: str | None = None,
         system_prompt: str | None = None,
+        max_tokens: int | None = None,
+        max_cost_usd: float | None = None,
     ) -> None:
         # Without a workspace (a remote task container), the caller supplies
         # the model, the context window, and the system prompt explicitly.
@@ -303,6 +319,8 @@ class Agent:
         # Per-request effort override (per-phase effort); None keeps the
         # provider setting.
         self.effort = effort
+        self.max_tokens = max(0, int(max_tokens)) if max_tokens else None
+        self.max_cost_usd = float(max_cost_usd) if max_cost_usd else None
         self.active_study = active_study
         self.private = private
         self._approver = approver
@@ -311,6 +329,19 @@ class Agent:
             workspace.config.provider.context_window if workspace else 0
         )
         self._fixed_system_prompt = system_prompt
+        # The canonical assembler needs a workspace (tool-result offload lives
+        # under it). Headless runs without one keep the in-memory trim below.
+        self.context: ContextAssembler | None = (
+            ContextAssembler(
+                workspace,
+                _policy_for(workspace, tools),
+                settings=workspace.config.context,
+                context_window=self.context_window,
+                log=self._log,
+            )
+            if workspace is not None
+            else None
+        )
         self.messages: list[dict[str, Any]] = [
             {"role": "system", "content": self._system_prompt(active_study)}
         ]
@@ -320,6 +351,9 @@ class Agent:
         self.last_context_tokens = 0
         self.last_steps = 0
         self._cancelled = False
+        self._ledger_failed = False
+        self._ledger_error = ""
+        self._repairs: dict[str, int] = {}
         # The tool context is shared: one policy, one session, one approver.
         if ctx is not None:
             if self.session is not None:
@@ -347,13 +381,21 @@ class Agent:
             if self.session.is_closed():
                 return
             self.session.append(event_type, _shrink(data or {}))
-        except (PandaError, OSError):
-            # Provenance failure must not fabricate success, but the turn can
-            # still return the model output; the error is surfaced separately.
+        except (PandaError, OSError) as exc:
+            # A turn without a verifiable ledger cannot claim success.
+            self._ledger_failed = True
+            self._ledger_error = f"{event_type}: {exc}"
             self._emit("log_error", event_type=event_type)
 
     async def _approve(self, request: ApprovalRequest) -> bool:
-        self._log("approval.request", request.to_dict())
+        record = request.to_dict()
+        preview = record.pop("preview", "")
+        # The diff can contain credential material from a file the read policy
+        # would refuse; the ledger keeps only a digest of it.
+        digest = hashlib.sha256(preview.encode("utf-8")).hexdigest() if preview else ""
+        record["preview_sha256"] = digest
+        record["preview_chars"] = len(preview)
+        self._log("approval.request", record)
         self._emit("approval_request", **request.to_dict())
         approved = False
         if self._approver is not None:
@@ -378,9 +420,18 @@ class Agent:
         if not self.context_window:
             return 0.0
         return min(1.0, self.last_context_tokens / self.context_window)
+
+    def _budget_exceeded(self) -> bool:
+        """Token budget always applies; cost only when the provider reports it."""
+
+        if self.max_tokens and self.usage_total.total_tokens >= self.max_tokens:
+            return True
+        if self.max_cost_usd and self.usage_total.cost_usd is not None:
+            return self.usage_total.cost_usd >= self.max_cost_usd
+        return False
     # ---- context ----
     def _context_budget_chars(self) -> int:
-        # Conservative chars-per-token (4) with 10% headroom for tool payloads.
+        # Same budget as ContextAssembler: 4 chars per token, 10% headroom.
         return max(4_000, int(self.context_window * 4 * 0.9))
 
     def estimate_context_tokens(self) -> int:
@@ -463,6 +514,13 @@ class Agent:
         return True
 
     def _trim(self) -> None:
+        if self.context is not None:
+            self.context.context_window = max(1, self.context_window)
+            # Kept as a thin wrapper: `assemble` is the only place that mutates
+            # the conversation, so trim, masking and offload cannot drift apart.
+            if self.context.trim(self.messages):
+                self._drop_thinking()
+            return
         budget = self._context_budget_chars()
         edited = False
         if _messages_chars(self.messages) > budget:
@@ -489,6 +547,7 @@ class Agent:
             raise ValueError("user message is empty")
         self.turn_index += 1
         turn = self.turn_index
+        self._repairs = {}
         self._log(
             "turn.start",
             {
@@ -519,16 +578,31 @@ class Agent:
         )
         reopens = 0
         try:
+            # Only the local registry brokers MCP servers; a remote Toolset has none.
+            ensure_mcp = getattr(self.tools, "ensure_mcp", None)
+            if ensure_mcp is not None:
+                await ensure_mcp()
             while steps < self.max_steps:
                 if deadline is not None and time.monotonic() >= deadline:
                     status = "deadline"
+                    break
+                if self._ledger_failed:
+                    status = "unverified"
                     break
                 steps += 1
                 if self.hooks.before_model is not None:
                     self._append_hook_message(
                         "before_model", await self.hooks.before_model(self)
                     )
-                self._trim()
+                if self.context is not None:
+                    # The window can change after construction (model switch).
+                    self.context.context_window = max(1, self.context_window)
+                    report = self.context.assemble(self.messages, step=steps)
+                    if report.trimmed or report.masked:
+                        # Edited history invalidates signed thinking blocks.
+                        self._drop_thinking()
+                else:
+                    self._trim()
                 step_parts: list[str] = []
                 calls: list[Any] = []
                 usage_box: list[Usage] = [Usage()]
@@ -577,6 +651,23 @@ class Agent:
                 else:
                     self.last_context_tokens = self.estimate_context_tokens()
                 self.usage_total = _usage_sum(self.usage_total, step_usage)
+                if self._budget_exceeded():
+                    status = "budget_exceeded"
+                    self._log(
+                        "budget.exceeded",
+                        {
+                            "max_tokens": self.max_tokens,
+                            "max_cost_usd": self.max_cost_usd,
+                            "usage": self.usage_total.to_dict(),
+                        },
+                    )
+                    self._emit(
+                        "budget_exceeded",
+                        max_tokens=self.max_tokens,
+                        max_cost_usd=self.max_cost_usd,
+                        usage=self.usage_total.to_dict(),
+                    )
+                    break
                 if not calls:
                     if (
                         self.hooks.before_finish is not None
@@ -591,11 +682,29 @@ class Agent:
                     break
                 notes: list[str] = []
                 for call in calls:
+                    if self._ledger_failed:
+                        self.messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call.id,
+                                "content": "aborted: session ledger failure",
+                            }
+                        )
+                        continue
                     tool_calls += 1
                     self._log(
                         "tool.call",
                         {"id": call.id, "name": call.name, "arguments": call.arguments},
                     )
+                    if self._ledger_failed:
+                        self.messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call.id,
+                                "content": "aborted: session ledger failure",
+                            }
+                        )
+                        continue
                     self._emit(
                         "tool_call",
                         id=call.id,
@@ -621,11 +730,18 @@ class Agent:
                         blocked=getattr(result, "blocked", False),
                         content=result.content,
                     )
+                    content = (
+                        self.context.prepare_tool_result(
+                            result.content, tool_call_id=call.id, tool_name=call.name
+                        )
+                        if self.context is not None
+                        else result.content
+                    )
                     self.messages.append(
                         {
                             "role": "tool",
                             "tool_call_id": call.id,
-                            "content": _tool_content(result),
+                            "content": _tool_content(result, content),
                         }
                     )
                     if self.hooks.after_tool is not None:
@@ -634,6 +750,9 @@ class Agent:
                             notes.append(note)
                 # One message after all results keeps tool results contiguous.
                 self._append_hook_message("after_tool", "\n\n".join(notes))
+                if self._ledger_failed:
+                    status = "unverified"
+                    break
                 if steps >= self.max_steps:
                     status = "max_steps"
         except asyncio.CancelledError:
@@ -647,6 +766,8 @@ class Agent:
             self._log("error", {"code": exc.code, "message": exc.message})
             self._emit("error", code=exc.code, message=exc.message)
             raise
+        if self._ledger_failed:
+            status = "unverified"
         self._log(
             "turn.end",
             {
@@ -733,11 +854,58 @@ class Agent:
         try:
             arguments = call.parsed_arguments()
         except ProviderError as exc:
-            return ToolResult(
+            result = ToolResult(
                 ok=False,
                 content=json.dumps({"ok": False, "error": exc.message}, ensure_ascii=False),
+                data={"code": "invalid_input"},
             )
-        return await self.tools.call(call.name, arguments)
+        else:
+            result = await self.tools.call(call.name, arguments)
+        return self._repair(result, call)
+
+    def _repair(self, result: ToolResult, call: Any) -> ToolResult:
+        """Give one structured repair per tool and turn; never for policy.
+
+        Invalid input is a model mistake the model can fix if it sees the schema.
+        A policy denial is final: retrying it through another shape is exactly
+        what the fail-closed contract forbids.
+        """
+
+        if result.ok or result.blocked:
+            return result
+        code = str(result.data.get("code") or "")
+        if code != "invalid_input":
+            return result
+        attempts = self._repairs.get(call.name, 0)
+        if attempts >= 1:
+            return result
+        self._repairs[call.name] = attempts + 1
+        # Only the local registry exposes specs; a remote Toolset repairs without one.
+        specs = self.tools.specs() if isinstance(self.tools, ToolRegistry) else []
+        spec = next((item for item in specs if item.name == call.name), None)
+        error = str(result.data.get("error") or result.content)[:2_000]
+        structured = {
+            "ok": False,
+            "tool": call.name,
+            "error_kind": "invalid_input",
+            "error": error,
+            "repair": {
+                "attempt": 1,
+                "max_attempts": 1,
+                "instruction": (
+                    "Your arguments were rejected. Call this tool once more with "
+                    "valid JSON that matches the schema; do not retry a policy denial."
+                ),
+                "schema": spec.parameters if spec is not None else None,
+            },
+        }
+        self._log("tool.repair", {"tool": call.name, "attempt": 1, "error": error})
+        self._emit("tool_repair", tool=call.name, attempt=1)
+        return ToolResult(
+            ok=False,
+            content=json.dumps(structured, ensure_ascii=False),
+            data={"code": "invalid_input", "repair": 1},
+        )
 
     # ---- conversation control ----
     def set_model(self, model: str) -> None:

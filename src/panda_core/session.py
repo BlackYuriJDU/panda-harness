@@ -328,9 +328,28 @@ class SessionLog:
             ensure_dir(self.path.parent)
             flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY
             fd = os.open(self.path, flags, 0o600)
+            encoded = line.encode("utf-8")
+            written = 0
+            offset = os.fstat(fd).st_size
             try:
-                os.write(fd, line.encode("utf-8"))
+                while written < len(encoded):
+                    chunk = os.write(fd, encoded[written:])
+                    if chunk <= 0:
+                        raise SessionIntegrityError(
+                            f"short write to session log: {self.path}",
+                            hint="check free disk space; the partial line was rolled back",
+                        )
+                    written += chunk
                 os.fsync(fd)
+            except BaseException:
+                # Roll back a partial line so the hash chain never sees a
+                # truncated record, then re-raise.
+                try:
+                    os.ftruncate(fd, offset)
+                    os.fsync(fd)
+                except OSError:
+                    pass
+                raise
             finally:
                 os.close(fd)
             self._tail = (seq, digest)

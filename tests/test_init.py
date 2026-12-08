@@ -143,3 +143,39 @@ def test_init_dry_run_does_not_touch_existing_opencode(fake_corpus: Path) -> Non
 def test_init_rejects_missing_root(tmp_path: Path) -> None:
     with pytest.raises(ConfigError):
         initialize_workspace(tmp_path / "missing")
+
+def test_init_scaffold_creates_minimal_corpus(tmp_path: Path) -> None:
+    root = tmp_path / "empty"
+    root.mkdir()
+    initialize_workspace(root, scaffold=True)
+    validator = root / "corpus" / "validation" / "validate.mjs"
+    index = root / "corpus" / "studies" / "INDEX.md"
+    assert validator.is_file()
+    assert index.is_file()
+    assert (root / "corpus" / "evidence").is_dir()
+    assert (root / "corpus" / "claims").is_dir()
+    assert (root / ".panda" / "config.json").is_file()
+    before = validator.read_bytes()
+    second = initialize_workspace(root, scaffold=True)
+    assert second.created == []
+    assert validator.read_bytes() == before
+
+
+def test_init_scaffold_never_overwrites_a_corpus_file(tmp_path: Path) -> None:
+    root = tmp_path / "empty"
+    root.mkdir()
+    initialize_workspace(root, scaffold=True)
+    validator = root / "corpus" / "validation" / "validate.mjs"
+    validator.write_text("// custom validator\n", encoding="utf-8")
+    initialize_workspace(root, scaffold=True, force=True)
+    assert validator.read_text(encoding="utf-8") == "// custom validator\n"
+
+
+def test_init_scaffold_dry_run_plans_without_writing(tmp_path: Path) -> None:
+    root = tmp_path / "empty"
+    root.mkdir()
+    result = initialize_workspace(root, scaffold=True, dry_run=True)
+    assert result.dry_run
+    assert not (root / "corpus").exists()
+    assert not (root / ".panda").exists()
+    assert any("validate.mjs" in item for item in result.created)
