@@ -52,10 +52,12 @@ fn resolve_inside(root: &Path, value: &str) -> Result<(PathBuf, String), String>
     };
     let resolved = normalize_lexically(&candidate);
     let normalized_root = normalize_lexically(root);
-    let relative = resolved
+    let relative_text = resolved
         .strip_prefix(&normalized_root)
-        .map_err(|_| format!("path escapes the workspace: {value}"))?;
-    Ok((resolved, relative.to_string_lossy().replace('\\', "/")))
+        .map_err(|_| format!("path escapes the workspace: {value}"))?
+        .to_string_lossy()
+        .replace('\\', "/");
+    Ok((resolved, relative_text))
 }
 
 fn read_file(root: &Path, policy: &PolicyDoc, arguments: &Value) -> (bool, String, Value) {
