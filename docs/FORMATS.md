@@ -113,7 +113,8 @@ Path: `<session>.anchor.json`, written atomically after every append.
   "schema": "panda.session.anchor.v1",
   "session_id": "s_…",
   "seq": 42,
-  "hash": "64 hex chars"
+  "hash": "64 hex chars",
+  "updated_at": "2026-01-01T00:00:00.000Z"
 }
 ```
 
