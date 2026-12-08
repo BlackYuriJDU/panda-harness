@@ -6,7 +6,7 @@ from pathlib import Path
 
 from panda_core.shadow import (
     SHADOW_BUDGET_CASES,
-    SHADOW_PROVIDER_CHUNKS,
+    SHADOW_PROVIDER_PROTOCOLS,
     SHADOW_SESSION_ID,
     SHADOW_TOOLS_CASES,
     build_shadow_agent,
@@ -78,29 +78,77 @@ def test_tools_shadow_corpus_is_deterministic(tmp_path: Path) -> None:
     assert built["expected"] == build_shadow_tools(tmp_path / "tools2")["expected"]
 
 
-def test_provider_shadow_corpus_is_deterministic(tmp_path: Path) -> None:
+def test_provider_shadow_covers_all_protocols(tmp_path: Path) -> None:
     built = build_shadow_provider(tmp_path / "provider")
-    rows = built["expected"]
-    types = [row["type"] for row in rows]
-    assert types == ["text", "text", "tool_delta", "tool_delta", "usage", "done"]
-    assert rows[0]["text"] == "Hel"
-    assert rows[1]["text"] == "lo"
-    assert rows[2]["arguments"] == '{"mes'
-    assert rows[2]["name"] == "session_note"
-    assert rows[3]["arguments"] == 'sage":"shadow"}'
-    usage = rows[4]
-    assert usage["total_tokens"] == 15
-    assert usage["cached_tokens"] == 3
-    assert usage["cache_write_tokens"] == 2
-    assert abs(usage["cost_usd"] - 0.001) < 1e-9
-    done = rows[5]
-    assert done["finish_reason"] == "tool_calls"
-    assert done["model"] == "opencode-go/shadow"
-    assert done["tool_calls"] == [
-        {"id": "call_1", "name": "session_note", "arguments": '{"message":"shadow"}'}
+    protocols = {item["name"]: item["expected"] for item in built["protocols"]}
+    assert sorted(protocols) == ["anthropic", "google", "openai-chat", "responses"]
+
+    openai_chat = protocols["openai-chat"]
+    assert [row["type"] for row in openai_chat] == [
+        "text",
+        "text",
+        "tool_delta",
+        "tool_delta",
+        "usage",
+        "done",
     ]
-    assert len(SHADOW_PROVIDER_CHUNKS) == 6
-    assert built["expected"] == build_shadow_provider(tmp_path / "provider2")["expected"]
+    assert openai_chat[2]["arguments"] == '{"mes'
+    assert openai_chat[3]["arguments"] == 'sage":"shadow"}'
+    assert openai_chat[4]["cached_tokens"] == 3
+    assert openai_chat[4]["cache_write_tokens"] == 2
+    assert openai_chat[5]["tool_calls"][0]["arguments"] == '{"message":"shadow"}'
+
+    anthropic = protocols["anthropic"]
+    assert [row["type"] for row in anthropic] == [
+        "text",
+        "text",
+        "tool_delta",
+        "tool_delta",
+        "tool_delta",
+        "usage",
+        "done",
+    ]
+    assert anthropic[2]["id"] == "toolu_1"
+    assert anthropic[3]["arguments"] == '{"mes'
+    assert anthropic[5]["prompt_tokens"] == 10
+    assert anthropic[5]["cached_tokens"] == 3
+    assert anthropic[5]["cache_write_tokens"] == 2
+    assert anthropic[6]["finish_reason"] == "tool_calls"
+    assert anthropic[6]["model"] == "opencode-go/claude-shadow"
+
+    responses = protocols["responses"]
+    assert [row["type"] for row in responses] == [
+        "text",
+        "text",
+        "tool_delta",
+        "tool_delta",
+        "tool_delta",
+        "usage",
+        "done",
+    ]
+    assert responses[2]["id"] == "call_1"
+    assert responses[2]["arguments"] == ""
+    assert responses[5]["cached_tokens"] == 3
+    assert responses[5]["cache_write_tokens"] == 2
+    assert responses[6]["finish_reason"] == "tool_calls"
+
+    google = protocols["google"]
+    assert [row["type"] for row in google] == [
+        "text",
+        "text",
+        "tool_delta",
+        "usage",
+        "done",
+    ]
+    assert google[2]["arguments"] == '{"message":"shadow"}'
+    assert google[3]["cached_tokens"] == 3
+    assert google[3]["cache_write_tokens"] == 0
+    assert google[4]["finish_reason"] == "tool_calls"
+    assert google[4]["tool_calls"][0]["id"] == "call_1"
+
+    assert len(SHADOW_PROVIDER_PROTOCOLS) == 4
+    again = build_shadow_provider(tmp_path / "provider2")
+    assert built["protocols"] == again["protocols"]
 
 
 def test_agent_shadow_corpus_is_deterministic(tmp_path: Path) -> None:

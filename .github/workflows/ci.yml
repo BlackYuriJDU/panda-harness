@@ -221,11 +221,15 @@ jobs:
           ./spike-rust/target/release/panda-spike --shadow-provider "$RUNNER_TEMP/provider" | tee "$RUNNER_TEMP/provider_rust.json"
           python - <<'PY'
           import json, os, pathlib
-          python_side = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "provider_python.json").read_text())["expected"]
+          python_side = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "provider_python.json").read_text())["protocols"]
           rust_side = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "provider_rust.json").read_text())
           assert rust_side["ok"] is True, rust_side["mismatches"]
-          assert rust_side["events"] == python_side, (rust_side["events"], python_side)
-          print("shadow provider parity:", {"events": len(python_side)})
+          python_map = {item["name"]: item["expected"] for item in python_side}
+          rust_map = {item["name"]: item["events"] for item in rust_side["protocols"]}
+          assert sorted(python_map) == sorted(rust_map), (python_map, rust_map)
+          for name, expected in python_map.items():
+              assert rust_map[name] == expected, (name, rust_map[name], expected)
+          print("shadow provider parity:", {"protocols": len(python_map)})
           PY
 
       - name: Shadow diff (agent layer)
