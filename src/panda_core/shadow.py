@@ -227,7 +227,7 @@ def build_shadow_tools(root: Path) -> dict[str, Any]:
                 "data": _normalized(result.data, workspace.root),
             }
         )
-    payload = {
+    document = {
         "schema": "panda.shadow.tools.v1",
         "cases": [
             {"tool": tool, "arguments": arguments}
@@ -501,7 +501,7 @@ def build_shadow_provider(root: Path) -> dict[str, Any]:
     document = {"schema": "panda.shadow.provider.v1", "protocols": protocols}
     cases_path = root / "cases.json"
     cases_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
         newline="\n",
     )
