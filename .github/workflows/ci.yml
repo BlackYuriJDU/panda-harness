@@ -176,3 +176,16 @@ jobs:
               "types": len(rust_side["event_types"]),
           })
           PY
+
+      - name: Shadow diff (policy layer)
+        run: |
+          python scripts/shadow_policy.py --out "$RUNNER_TEMP/policy" > "$RUNNER_TEMP/policy_python.json"
+          ./spike-rust/target/release/panda-spike --shadow-policy "$RUNNER_TEMP/policy" > "$RUNNER_TEMP/policy_rust.json"
+          python - <<'PY'
+          import json, os, pathlib
+          python_side = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "policy_python.json").read_text())["expected"]
+          rust_side = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "policy_rust.json").read_text())
+          assert rust_side["ok"] is True, rust_side["mismatches"]
+          assert rust_side["decisions"] == python_side, (rust_side["decisions"], python_side)
+          print("shadow policy parity:", {"cases": len(python_side)})
+          PY

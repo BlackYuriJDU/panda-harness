@@ -1,6 +1,7 @@
 //! R2 spike: a Rust process that completes the same scripted turn as the Python
 //! `tool-loop` bench case and reports boot, RSS, wall time and chain verification.
 
+mod policy;
 mod provider;
 mod session;
 mod tools;
@@ -37,11 +38,35 @@ struct Cli {
     /// R3 shadow mode: verify a Python session and print the normalized diff.
     #[arg(long)]
     shadow_session: Option<PathBuf>,
+    /// R3 shadow mode: decide a Python policy corpus and print the diff.
+    #[arg(long)]
+    shadow_policy: Option<PathBuf>,
 }
 
 fn main() {
     let started = Instant::now();
     let cli = Cli::parse();
+    if let Some(directory) = cli.shadow_policy.clone() {
+        match policy::shadow_policy(&directory) {
+            Ok(shadow) => {
+                let ok = shadow.mismatches.is_empty();
+                let payload = json!({
+                    "ok": ok,
+                    "mismatches": shadow.mismatches,
+                    "decisions": shadow.decisions,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into())
+                );
+                std::process::exit(if ok { 0 } else { 4 });
+            }
+            Err(error) => {
+                eprintln!("policy shadow failed: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
     if let Some(path) = cli.shadow_session.clone() {
         let anchor = path.with_extension("anchor.json");
         let report = session::verify_session(&path, Some(&anchor));
