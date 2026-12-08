@@ -266,7 +266,7 @@ SHADOW_PROVIDER_CHUNKS: tuple[dict[str, Any], ...] = (
             {
                 "delta": {
                     "tool_calls": [
-                        {"index": 0, "function": {"arguments": 'sage":"shadow"}'}
+                        {"index": 0, "function": {"arguments": 'sage":"shadow"}'}}
                     ]
                 }
             }
