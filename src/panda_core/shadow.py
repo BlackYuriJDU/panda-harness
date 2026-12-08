@@ -254,10 +254,43 @@ SHADOW_PROVIDER_PROTOCOLS: tuple[dict[str, Any], ...] = (
         "name": "openai-chat",
         "model": "opencode-go/deepseek-v4.1-flash",
         "chunks": (
-            {"model": "opencode-go/shadow", "choices": [{"delta": {"role": "assistant", "content": "Hel"}}]},
+            {
+                "model": "opencode-go/shadow",
+                "choices": [{"delta": {"role": "assistant", "content": "Hel"}}],
+            },
             {"choices": [{"delta": {"content": "lo"}}]},
-            {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "session_note", "arguments": '{"mes'}}]}}]},
-            {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": 'sage":"shadow"}'}}]}}]},
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_1",
+                                    "function": {
+                                        "name": "session_note",
+                                        "arguments": '{"mes',
+                                    },
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "function": {"arguments": 'sage":"shadow"}'},
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
             {
                 "choices": [{"delta": {}, "finish_reason": "tool_calls"}],
                 "usage": {
@@ -287,8 +320,16 @@ SHADOW_PROVIDER_PROTOCOLS: tuple[dict[str, Any], ...] = (
                     },
                 },
             },
-            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "Hel"}},
-            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "lo"}},
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "text", "text": "Hel"},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "lo"},
+            },
             {
                 "type": "content_block_start",
                 "index": 1,
