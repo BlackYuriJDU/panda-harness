@@ -136,7 +136,7 @@ fn main() {
                 let payload = json!({
                     "ok": ok,
                     "mismatches": shadow.mismatches,
-                    "events": shadow.events,
+                    "protocols": shadow.protocols,
                 });
                 println!("{}", serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into()));
                 std::process::exit(if ok { 0 } else { 4 });
