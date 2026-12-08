@@ -5,9 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 
 from panda_core.shadow import (
+    SHADOW_PROVIDER_CHUNKS,
     SHADOW_SESSION_ID,
     SHADOW_TOOLS_CASES,
     build_shadow_policy,
+    build_shadow_provider,
     build_shadow_session,
     build_shadow_tools,
 )
@@ -72,3 +74,28 @@ def test_tools_shadow_corpus_is_deterministic(tmp_path: Path) -> None:
     assert bad_pattern["ok"] is False
     assert "pattern must be relative" in bad_pattern["content"]
     assert built["expected"] == build_shadow_tools(tmp_path / "tools2")["expected"]
+
+
+def test_provider_shadow_corpus_is_deterministic(tmp_path: Path) -> None:
+    built = build_shadow_provider(tmp_path / "provider")
+    rows = built["expected"]
+    types = [row["type"] for row in rows]
+    assert types == ["text", "text", "tool_delta", "tool_delta", "usage", "done"]
+    assert rows[0]["text"] == "Hel"
+    assert rows[1]["text"] == "lo"
+    assert rows[2]["arguments"] == '{"mes'
+    assert rows[2]["name"] == "session_note"
+    assert rows[3]["arguments"] == 'sage":"shadow"}'
+    usage = rows[4]
+    assert usage["total_tokens"] == 15
+    assert usage["cached_tokens"] == 3
+    assert usage["cache_write_tokens"] == 2
+    assert abs(usage["cost_usd"] - 0.001) < 1e-9
+    done = rows[5]
+    assert done["finish_reason"] == "tool_calls"
+    assert done["model"] == "opencode-go/shadow"
+    assert done["tool_calls"] == [
+        {"id": "call_1", "name": "session_note", "arguments": '{"message":"shadow"}'}
+    ]
+    assert len(SHADOW_PROVIDER_CHUNKS) == 6
+    assert built["expected"] == build_shadow_provider(tmp_path / "provider2")["expected"]
