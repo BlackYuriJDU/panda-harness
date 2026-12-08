@@ -1,0 +1,54 @@
+{
+  "schema": "panda.golden.v1",
+  "shape": {
+    "auto_validate": "bool",
+    "context": {
+      "masking": "bool",
+      "masking_block_steps": "int",
+      "masking_keep_results": "int",
+      "offload": "bool",
+      "offload_max_files": "int",
+      "offload_preview_chars": "int",
+      "offload_threshold_chars": "int"
+    },
+    "created_with": "str",
+    "instructions": "str",
+    "logging": {
+      "log_tasks": "bool",
+      "redact": "bool"
+    },
+    "mcp": {
+      "servers": {}
+    },
+    "model": "str",
+    "node": "str",
+    "node_min_major": "int",
+    "opencode": {
+      "agent": "str",
+      "binary": "str",
+      "config_path": "str",
+      "panda_command": [
+        "list",
+        "str"
+      ],
+      "standalone": "bool"
+    },
+    "provider": {
+      "api_key_env": "str",
+      "base_url": "str",
+      "context_window": "int",
+      "max_output_tokens": "int",
+      "max_retries": "int",
+      "name": "str",
+      "retry_base_seconds": "float",
+      "temperature": "float",
+      "timeout_seconds": "float"
+    },
+    "schema_version": "int",
+    "timeouts": {
+      "run_seconds": "null",
+      "validate_seconds": "int"
+    },
+    "validator": "str"
+  }
+}

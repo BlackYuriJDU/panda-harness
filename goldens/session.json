@@ -1,0 +1,90 @@
+{
+  "anchor_schema": "panda.session.anchor.v1",
+  "data_keys": {
+    "context.after": [
+      "chars",
+      "masked",
+      "messages",
+      "step",
+      "tokens",
+      "trimmed"
+    ],
+    "context.before": [
+      "chars",
+      "messages",
+      "step",
+      "tokens"
+    ],
+    "message.assistant": [
+      "chars",
+      "content",
+      "tool_calls"
+    ],
+    "message.user": [
+      "chars",
+      "content"
+    ],
+    "note": [
+      "message",
+      "tool"
+    ],
+    "session.start": [
+      "label",
+      "metadata",
+      "private"
+    ],
+    "tool.call": [
+      "arguments",
+      "id",
+      "name"
+    ],
+    "tool.result": [
+      "blocked",
+      "content",
+      "id",
+      "name",
+      "ok"
+    ],
+    "turn.end": [
+      "status",
+      "steps",
+      "text_chars",
+      "tool_calls",
+      "turn",
+      "usage"
+    ],
+    "turn.start": [
+      "active_study",
+      "max_steps",
+      "model",
+      "turn"
+    ]
+  },
+  "event_count": 13,
+  "event_schema": "panda.session.event.v1",
+  "event_types": [
+    "session.start",
+    "turn.start",
+    "message.user",
+    "context.before",
+    "context.after",
+    "message.assistant",
+    "tool.call",
+    "note",
+    "tool.result",
+    "context.before",
+    "context.after",
+    "message.assistant",
+    "turn.end"
+  ],
+  "hash_hex": true,
+  "prev_hex": true,
+  "schema": "panda.golden.v1",
+  "seq_is_contiguous": true,
+  "seq_starts_at": 1,
+  "status": "completed",
+  "steps": 2,
+  "tool_calls": 1,
+  "ts_utc": true,
+  "verify_ok": true
+}

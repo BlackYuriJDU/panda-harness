@@ -1,0 +1,384 @@
+{
+  "schema": "panda.golden.v1",
+  "value": {
+    "default": "ask",
+    "rules": [
+      {
+        "actions": [
+          "read"
+        ],
+        "effect": "allow",
+        "id": "read-default",
+        "reason": "",
+        "resources": [
+          "*"
+        ],
+        "risk": "low"
+      },
+      {
+        "actions": [
+          "read"
+        ],
+        "effect": "hard_deny",
+        "id": "read-secrets",
+        "reason": "credential material",
+        "resources": [
+          "*.env",
+          "*.env.*",
+          "*/.env",
+          "*/.env.*",
+          "*.pem",
+          "*.key"
+        ],
+        "risk": "critical"
+      },
+      {
+        "actions": [
+          "read"
+        ],
+        "effect": "hard_deny",
+        "id": "read-private-keys",
+        "reason": "private key or cloud credential",
+        "resources": [
+          "*id_rsa*",
+          "*id_ed25519*",
+          "*/.ssh/*",
+          "*/.aws/credentials"
+        ],
+        "risk": "critical"
+      },
+      {
+        "actions": [
+          "read"
+        ],
+        "effect": "hard_deny",
+        "id": "read-agent-credentials",
+        "reason": "agent credential store",
+        "resources": [
+          "*/.config/opencode/service.json",
+          "*/.claude/.credentials.json"
+        ],
+        "risk": "critical"
+      },
+      {
+        "actions": [
+          "write",
+          "edit"
+        ],
+        "effect": "deny",
+        "id": "write-default-deny",
+        "reason": "",
+        "resources": [
+          "*"
+        ],
+        "risk": "high"
+      },
+      {
+        "actions": [
+          "write",
+          "edit"
+        ],
+        "effect": "allow",
+        "id": "write-scopes",
+        "reason": "",
+        "resources": [
+          "corpus/*",
+          "memory/*"
+        ],
+        "risk": "low"
+      },
+      {
+        "actions": [
+          "write",
+          "edit"
+        ],
+        "effect": "ask",
+        "id": "write-release",
+        "reason": "release manifests require review",
+        "resources": [
+          "corpus/releases/*"
+        ],
+        "risk": "high"
+      },
+      {
+        "actions": [
+          "write",
+          "edit"
+        ],
+        "effect": "ask",
+        "id": "write-review-scopes",
+        "reason": "review-owned scope",
+        "resources": [
+          "preprint/*",
+          "pipeline/*",
+          "tests/*",
+          "rules/*",
+          "research/*",
+          "colaboracao/*"
+        ],
+        "risk": "high"
+      },
+      {
+        "actions": [
+          "delete"
+        ],
+        "effect": "deny",
+        "id": "delete-default-deny",
+        "reason": "",
+        "resources": [
+          "*"
+        ],
+        "risk": "high"
+      },
+      {
+        "actions": [
+          "delete"
+        ],
+        "effect": "ask",
+        "id": "delete-corpus",
+        "reason": "deletion is irreversible",
+        "resources": [
+          "corpus/*",
+          "memory/*"
+        ],
+        "risk": "high"
+      },
+      {
+        "actions": [
+          "shell"
+        ],
+        "effect": "ask",
+        "id": "shell-default-ask",
+        "reason": "",
+        "resources": [
+          "*"
+        ],
+        "risk": "medium"
+      },
+      {
+        "actions": [
+          "shell"
+        ],
+        "effect": "allow",
+        "id": "shell-readonly",
+        "reason": "",
+        "resources": [
+          "git status*",
+          "git diff*",
+          "git log*",
+          "git show*",
+          "git branch*",
+          "node corpus/validation/validate.mjs*",
+          "panda validate*"
+        ],
+        "risk": "low"
+      },
+      {
+        "actions": [
+          "shell"
+        ],
+        "effect": "ask",
+        "id": "shell-push",
+        "reason": "",
+        "resources": [
+          "git push*"
+        ],
+        "risk": "high"
+      },
+      {
+        "actions": [
+          "shell"
+        ],
+        "effect": "hard_deny",
+        "id": "shell-force-push",
+        "reason": "history rewrite or remote deletion",
+        "resources": [
+          "git push *--force*",
+          "git push *-f*",
+          "git push *--mirror*",
+          "git push *--delete*"
+        ],
+        "risk": "critical"
+      },
+      {
+        "actions": [
+          "shell"
+        ],
+        "effect": "hard_deny",
+        "id": "shell-destructive",
+        "reason": "destructive or remote-code operation",
+        "resources": [
+          "git reset *--hard*",
+          "git clean *-f*",
+          "rm -rf*",
+          "rm -fr*",
+          "Remove-Item *-Recurse*",
+          "Remove-Item *-Force*",
+          "format *",
+          "diskpart*",
+          "shutdown*"
+        ],
+        "risk": "critical"
+      },
+      {
+        "actions": [
+          "network",
+          "webfetch",
+          "websearch"
+        ],
+        "effect": "ask",
+        "id": "network-default-ask",
+        "reason": "",
+        "resources": [
+          "*"
+        ],
+        "risk": "medium"
+      },
+      {
+        "actions": [
+          "git"
+        ],
+        "effect": "ask",
+        "id": "git-default-ask",
+        "reason": "",
+        "resources": [
+          "*"
+        ],
+        "risk": "medium"
+      },
+      {
+        "actions": [
+          "git"
+        ],
+        "effect": "allow",
+        "id": "git-readonly",
+        "reason": "",
+        "resources": [
+          "status*",
+          "diff*",
+          "log*",
+          "show*",
+          "branch*"
+        ],
+        "risk": "low"
+      },
+      {
+        "actions": [
+          "git"
+        ],
+        "effect": "ask",
+        "id": "git-push",
+        "reason": "",
+        "resources": [
+          "push*"
+        ],
+        "risk": "high"
+      },
+      {
+        "actions": [
+          "git"
+        ],
+        "effect": "hard_deny",
+        "id": "git-force-push",
+        "reason": "history rewrite",
+        "resources": [
+          "push*--force*",
+          "push*-f*",
+          "push*--mirror*"
+        ],
+        "risk": "critical"
+      },
+      {
+        "actions": [
+          "release"
+        ],
+        "effect": "allow",
+        "id": "release-build",
+        "reason": "",
+        "resources": [
+          "build*"
+        ],
+        "risk": "low"
+      },
+      {
+        "actions": [
+          "release"
+        ],
+        "effect": "hard_deny",
+        "id": "release-publish",
+        "reason": "v0.1 never publishes; use the release workflow with human approval",
+        "resources": [
+          "publish*"
+        ],
+        "risk": "critical"
+      },
+      {
+        "actions": [
+          "spend"
+        ],
+        "effect": "ask",
+        "id": "spend-default-ask",
+        "reason": "",
+        "resources": [
+          "*"
+        ],
+        "risk": "critical"
+      },
+      {
+        "actions": [
+          "tool"
+        ],
+        "effect": "ask",
+        "id": "tool-default-ask",
+        "reason": "",
+        "resources": [
+          "*"
+        ],
+        "risk": "medium"
+      },
+      {
+        "actions": [
+          "tool"
+        ],
+        "effect": "allow",
+        "id": "tool-panda-readonly",
+        "reason": "",
+        "resources": [
+          "panda_workspace_info",
+          "panda_validate",
+          "panda_policy_check",
+          "panda_study_list",
+          "panda_study_show",
+          "panda_session_note"
+        ],
+        "risk": "low"
+      },
+      {
+        "actions": [
+          "question"
+        ],
+        "effect": "allow",
+        "id": "question-allow",
+        "reason": "",
+        "resources": [
+          "*"
+        ],
+        "risk": "low"
+      },
+      {
+        "actions": [
+          "external_read",
+          "external_write"
+        ],
+        "effect": "ask",
+        "id": "external-default-ask",
+        "reason": "",
+        "resources": [
+          "*"
+        ],
+        "risk": "high"
+      }
+    ],
+    "schema_version": 1
+  }
+}
