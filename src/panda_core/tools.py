@@ -513,7 +513,11 @@ class ToolRegistry:
     async def call(self, name: str, arguments: dict[str, Any] | str | None) -> ToolResult:
         spec = self._specs.get(name)
         if spec is None:
-            return _fail(name, f"unknown tool: {name}", data={"available": list(self._specs)})
+            return _fail(
+                name,
+                f"unknown tool: {name}",
+                data={"available": list(self._specs), "code": "invalid_input"},
+            )
         if arguments is None:
             args: dict[str, Any] = {}
         elif isinstance(arguments, str):
@@ -524,30 +528,43 @@ class ToolRegistry:
                 try:
                     value = json.loads(text)
                 except json.JSONDecodeError as exc:
-                    return _fail(name, f"arguments are not valid JSON: {exc.msg}")
+                    return _fail(
+                        name,
+                        f"arguments are not valid JSON: {exc.msg}",
+                        data={"code": "invalid_input"},
+                    )
                 if not isinstance(value, dict):
-                    return _fail(name, "arguments must be a JSON object")
+                    return _fail(
+                        name, "arguments must be a JSON object", data={"code": "invalid_input"}
+                    )
                 args = value
         elif isinstance(arguments, dict):
             args = arguments
         else:
-            return _fail(name, "arguments must be an object or JSON object string")
+            return _fail(
+                name, "arguments must be an object or JSON object string",
+                data={"code": "invalid_input"},
+            )
 
         required = spec.parameters.get("required", [])
         missing = [key for key in required if key not in args]
         if missing:
-            return _fail(name, f"missing required argument(s): {', '.join(missing)}")
+            return _fail(
+                name,
+                f"missing required argument(s): {', '.join(missing)}",
+                data={"code": "invalid_input"},
+            )
         handler = self._handlers[name]
         try:
             return await handler(args)
         except ToolInputError as exc:
-            return _fail(name, str(exc))
+            return _fail(name, str(exc), data={"code": "invalid_input"})
         except PandaError as exc:
             return _fail(name, exc.message, data={"code": exc.code, **(exc.details or {})})
         except OSError as exc:
             return _fail(name, f"filesystem error: {exc.strerror or exc}")
         except (ValueError, TypeError) as exc:
-            return _fail(name, f"invalid arguments: {exc}")
+            return _fail(name, f"invalid arguments: {exc}", data={"code": "invalid_input"})
 
     # ---- MCP tools ----
     async def ensure_mcp(self) -> list[str]:

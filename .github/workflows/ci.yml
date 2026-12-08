@@ -158,3 +158,21 @@ jobs:
               "python": {key: case[key] for key in ("steps", "tool_calls", "prompt_tokens")},
           })
           PY
+
+      - name: Shadow diff (session layer)
+        run: |
+          python scripts/shadow_session.py --out "$RUNNER_TEMP/shadow" > "$RUNNER_TEMP/shadow_python.json"
+          SESSION=$(python -c "import json,sys; print(json.load(open(sys.argv[1]))['session'])" "$RUNNER_TEMP/shadow_python.json")
+          ./spike-rust/target/release/panda-spike --shadow-session "$SESSION" > "$RUNNER_TEMP/shadow_rust.json"
+          python - <<'PY'
+          import json, os, pathlib
+          python_side = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "shadow_python.json").read_text())["normalized"]
+          rust_side = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "shadow_rust.json").read_text())
+          assert rust_side["ok"] is True, rust_side
+          assert rust_side["events"] == python_side["events"], (rust_side, python_side)
+          assert rust_side["event_types"] == python_side["event_types"], (rust_side, python_side)
+          print("shadow session parity:", {
+              "events": rust_side["events"],
+              "types": len(rust_side["event_types"]),
+          })
+          PY
