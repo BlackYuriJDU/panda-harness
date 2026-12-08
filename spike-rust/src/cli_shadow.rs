@@ -83,11 +83,9 @@ mod tests {
 
     #[test]
     fn parses_the_python_version_literal() {
-        let source = "__version__ = "1.2.3"
-";
+        let source = "__version__ = \"1.2.3\"\n";
         assert_eq!(parse_version(source).as_deref(), Some("1.2.3"));
-        assert_eq!(parse_version("VERSION = '1.2.3'
-"), None);
+        assert_eq!(parse_version("VERSION = '1.2.3'"), None);
     }
 
     #[test]
