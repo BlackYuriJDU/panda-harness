@@ -317,7 +317,15 @@ async def _collect_provider_rows() -> list[dict[str, Any]]:
             if isinstance(event, TextDelta):
                 rows.append({"type": "text", "text": event.text})
             elif isinstance(event, ToolCallDelta):
-                rows.append({"type": "tool_delta", "index": event.index, "id": event.id, "name": event.name, "arguments": event.arguments})
+                rows.append(
+                    {
+                        "type": "tool_delta",
+                        "index": event.index,
+                        "id": event.id,
+                        "name": event.name,
+                        "arguments": event.arguments,
+                    }
+                )
             elif isinstance(event, UsageEvent):
                 rows.append({"type": "usage", **event.usage.to_dict()})
             elif isinstance(event, DoneEvent):
