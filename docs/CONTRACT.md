@@ -116,6 +116,13 @@ enabled legacy export both produce a warning line.
 | `timeouts.run_seconds` | `null` (no limit) |
 | `logging.redact` | `true` |
 | `logging.log_tasks` | `true` |
+| `context.offload` | `false` (large tool results go to `.panda/tool-results/`) |
+| `context.offload_threshold_chars` | `8000` |
+| `context.offload_preview_chars` | `1200` |
+| `context.offload_max_files` | `200` (oldest files are pruned) |
+| `context.masking` | `false` (old tool results are replaced by a placeholder) |
+| `context.masking_block_steps` | `4` (masking only moves at block boundaries) |
+| `context.masking_keep_results` | `3` (most recent tool results stay intact) |
 | `auto_validate` | `true` (validate the corpus after every successful write) |
 | `mcp.servers` | `{}` (external stdio MCP servers; see below) |
 
@@ -129,6 +136,26 @@ the environment variable name is.
 `mcp__<name>__<tool>` and every call is authorized as action `tool`, which defaults
 to `ask`: a `read_only` flag never grants access. Server processes inherit a
 credential-scrubbed environment, never the harness or provider secrets.
+
+### 3.3 Context assembly
+
+Trim, offload and masking run in one place (`panda_core.context.ContextAssembler`),
+in a fixed order, so they cannot invalidate each other's cache prefix silently.
+Every step records `context.before` and `context.after` in the ledger (messages,
+chars, tokens), plus `context.trim`, `context.offload` and
+`context.offload_skipped` when they apply.
+
+Offload is fail-closed: a tool result is written to `.panda/tool-results/` only
+after a successful redaction and only when the active policy allows the agent to
+read that path back; otherwise the result stays inline and the ledger says why.
+The written file is `0600` where the OS supports it, the directory is gitignored,
+and retention prunes the oldest files beyond `context.offload_max_files`.
+
+Masking replaces all but the last `masking_keep_results` tool results with a
+placeholder, and only at `masking_block_steps` boundaries: inside a block the
+prompt prefix stays byte-identical for the provider cache. It defaults to off and
+should only be enabled after the bench shows a lower cost per task without
+lowering completion.
 
 ## 4. Commands
 

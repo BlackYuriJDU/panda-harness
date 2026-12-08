@@ -241,7 +241,7 @@ def initialize_workspace(
     gitignore = config_dir / ".gitignore"
     if _merge_gitignore(
         gitignore,
-        ["sessions/", "backups/", "*.lock"],
+        ["sessions/", "backups/", "tool-results/", "*.lock"],
         dry_run=dry_run,
     ):
         action = "would update" if dry_run else "updated"

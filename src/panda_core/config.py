@@ -187,6 +187,25 @@ class LoggingSettings(BaseModel):
     log_tasks: bool = True
 
 
+class ContextSettings(BaseModel):
+    """Context assembly: offload (B3) and masking (B2) are opt-in.
+
+    Offload writes a large tool result to `.panda/tool-results/` after redaction
+    and a policy check; masking replaces old tool results with a placeholder at
+    fixed block boundaries. Both default to off so a plain run stays faithful.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    offload: bool = False
+    offload_threshold_chars: int = Field(default=8_000, ge=1_000, le=1_000_000)
+    offload_preview_chars: int = Field(default=1_200, ge=200, le=100_000)
+    offload_max_files: int = Field(default=200, ge=1, le=100_000)
+    masking: bool = False
+    masking_block_steps: int = Field(default=4, ge=1, le=1_000)
+    masking_keep_results: int = Field(default=3, ge=0, le=1_000)
+
+
 class MCPServerSettings(BaseModel):
     """One external MCP server (stdio). `read_only` is advisory, never a grant."""
 
@@ -229,6 +248,7 @@ class PandaConfig(BaseModel):
     opencode: OpencodeSettings = Field(default_factory=OpencodeSettings)
     timeouts: TimeoutSettings = Field(default_factory=TimeoutSettings)
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
+    context: ContextSettings = Field(default_factory=ContextSettings)
     mcp: MCPSettings = Field(default_factory=MCPSettings)
     instructions: str = DEFAULT_INSTRUCTIONS
     created_with: str = __version__
