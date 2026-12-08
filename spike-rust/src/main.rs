@@ -2,6 +2,7 @@
 //! `tool-loop` bench case and reports boot, RSS, wall time and chain verification.
 
 mod agent_shadow;
+mod cli_shadow;
 mod policy;
 mod provider;
 mod provider_shadow;
@@ -13,7 +14,7 @@ use clap::Parser;
 use provider::{ChatMessage, HttpProvider, Provider, ScriptedProvider};
 use serde_json::{json, Value};
 use session::SessionLog;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const MAX_STEPS: u32 = 4;
@@ -53,11 +54,52 @@ struct Cli {
     /// R3 shadow mode: run canonical trim and budget cases.
     #[arg(long)]
     shadow_agent: Option<PathBuf>,
+    /// R3 shadow mode: check the CLI contract.
+    #[arg(long)]
+    shadow_cli: Option<PathBuf>,
+    /// Print the same line as `panda version`.
+    #[arg(long)]
+    cli_version: bool,
 }
 
 fn main() {
     let started = Instant::now();
     let cli = Cli::parse();
+    if cli.cli_version {
+        match cli_shadow::version_from_file(Path::new(cli_shadow::VERSION_FILE)) {
+            Ok(version) => {
+                println!("panda {version}");
+                std::process::exit(0);
+            }
+            Err(error) => {
+                eprintln!("cli version failed: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Some(directory) = cli.shadow_cli.clone() {
+        match cli_shadow::shadow_cli(&directory) {
+            Ok(shadow) => {
+                let ok = shadow.mismatches.is_empty();
+                if !ok {
+                    for mismatch in &shadow.mismatches {
+                        eprintln!("mismatch: {mismatch}");
+                    }
+                }
+                let payload = json!({
+                    "ok": ok,
+                    "version": shadow.version,
+                    "mismatches": shadow.mismatches,
+                });
+                println!("{}", serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into()));
+                std::process::exit(if ok { 0 } else { 4 });
+            }
+            Err(error) => {
+                eprintln!("cli shadow failed: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
     if let Some(directory) = cli.shadow_agent.clone() {
         match agent_shadow::shadow_agent(&directory) {
             Ok(shadow) => {
