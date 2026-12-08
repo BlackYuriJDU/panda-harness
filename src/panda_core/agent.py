@@ -232,6 +232,7 @@ class Agent:
         self._cancelled = False
         self._ledger_failed = False
         self._ledger_error = ""
+        self._repairs: dict[str, int] = {}
         # The tool context is shared: one policy, one session, one approver.
         if self.session is not None:
             self.tools.ctx.session = self.session
@@ -317,6 +318,7 @@ class Agent:
             raise ValueError("user message is empty")
         self.turn_index += 1
         turn = self.turn_index
+        self._repairs = {}
         self._log(
             "turn.start",
             {
@@ -539,11 +541,56 @@ class Agent:
         try:
             arguments = call.parsed_arguments()
         except ProviderError as exc:
-            return ToolResult(
+            result = ToolResult(
                 ok=False,
                 content=json.dumps({"ok": False, "error": exc.message}, ensure_ascii=False),
+                data={"code": "invalid_input"},
             )
-        return await self.tools.call(call.name, arguments)
+        else:
+            result = await self.tools.call(call.name, arguments)
+        return self._repair(result, call)
+
+    def _repair(self, result: ToolResult, call: Any) -> ToolResult:
+        """Give one structured repair per tool and turn; never for policy.
+
+        Invalid input is a model mistake the model can fix if it sees the schema.
+        A policy denial is final: retrying it through another shape is exactly
+        what the fail-closed contract forbids.
+        """
+
+        if result.ok or result.blocked:
+            return result
+        code = str(result.data.get("code") or "")
+        if code != "invalid_input":
+            return result
+        attempts = self._repairs.get(call.name, 0)
+        if attempts >= 1:
+            return result
+        self._repairs[call.name] = attempts + 1
+        spec = next((item for item in self.tools.specs() if item.name == call.name), None)
+        error = str(result.data.get("error") or result.content)[:2_000]
+        structured = {
+            "ok": False,
+            "tool": call.name,
+            "error_kind": "invalid_input",
+            "error": error,
+            "repair": {
+                "attempt": 1,
+                "max_attempts": 1,
+                "instruction": (
+                    "Your arguments were rejected. Call this tool once more with "
+                    "valid JSON that matches the schema; do not retry a policy denial."
+                ),
+                "schema": spec.parameters if spec is not None else None,
+            },
+        }
+        self._log("tool.repair", {"tool": call.name, "attempt": 1, "error": error})
+        self._emit("tool_repair", tool=call.name, attempt=1)
+        return ToolResult(
+            ok=False,
+            content=json.dumps(structured, ensure_ascii=False),
+            data={"code": "invalid_input", "repair": 1},
+        )
 
     # ---- conversation control ----
     def set_model(self, model: str) -> None:

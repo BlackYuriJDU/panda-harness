@@ -45,13 +45,11 @@ panda validate --root examples/minimal-corpus
 
 ## What it is
 
-- An autonomous terminal agent (cockpit, line REPL, or headless `panda run`) for
-  a corpus with a canonical validator and a study registry.
+- An autonomous terminal agent (cockpit, line REPL, or headless `panda run`) for a corpus with a canonical validator and a study registry.
 - A provider client for OpenCode Go across four wire protocols, normalized into
   one event stream so the agent loop is protocol-agnostic.
-- A policy engine: ordered rules, last-match-wins, hard denies, `ask` treated as
-  deny when nobody can answer.
-- A hash-chained session ledger with a tail anchor and redaction.
+- A policy engine (ordered rules, last-match-wins, hard denies, `ask` as deny)
+  and a hash-chained session ledger with a tail anchor and redaction.
 - An optional MCP server for other clients; the runtime does not need it.
 
 ## What it is not
@@ -132,6 +130,9 @@ The scripted provider drives the real agent loop and a modeled prompt cache
 turns the messages actually sent into usage numbers. `duration_ms` is reported
 but never compared; a regression exits `1`.
 
+On a weak machine, `panda bench` and `panda setup --no-input` never call a model;
+keep the cockpit off (`panda --plain`) and enable `context.offload`.
+
 ## Tools and MCP
 
 The agent calls `workspace_info`, `read_file`, `list_files`, `grep`, `validate`,
@@ -170,8 +171,7 @@ The HTTP transport is loopback-only and has no authentication.
   to native executables instead of `cmd.exe`.
 - **Provenance before convenience.** Redaction happens before hashing; task text
   can be omitted with `--private`.
-- **Boring core.** Python 3.12, Typer, Rich, Pydantic, Textual; Node only for the
-  corpus validator.
+- **Boring core.** Python 3.12, Typer, Rich, Pydantic, Textual; Node only for the corpus validator.
 
 More detail: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md),
 [`docs/DESIGN.md`](docs/DESIGN.md), [`docs/FORMATS.md`](docs/FORMATS.md), and
@@ -186,6 +186,8 @@ python -m compileall -q src tests
 mypy
 pytest -q
 ```
+
+Single gate: `./scripts/gate.ps1` (ruff + mypy + pytest + bench).
 
 The suite uses a fixture corpus and a real Node validator; it never touches the
 network. See [`CONTRIBUTING.md`](CONTRIBUTING.md) and the [full handoff](docs/PANDA-HARNESS-COMPLETE.md).

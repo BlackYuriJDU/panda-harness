@@ -151,6 +151,26 @@ Context is trimmed by character budget derived from `provider.context_window`,
 never by dropping the system prompt. `max_steps` bounds a turn, so a model that
 keeps calling tools cannot run forever.
 
+### Context assembly
+
+Trim, offload and masking live in one place (`panda_core.context.ContextAssembler`)
+and run in a fixed order before every model call, so they cannot invalidate each
+other's cache prefix silently. Each step records `context.before` and
+`context.after`; trimming records `context.trim`. Offload is fail-closed: a large
+tool result is written to `.panda/tool-results/` only after redaction succeeds and
+the policy allows reading it back; otherwise it stays inline and the ledger says
+why. Masking is opt-in, keeps the most recent results, and only moves at block
+boundaries so the prefix stays byte-identical inside a block.
+
+### Repair loop
+
+Invalid tool input (bad JSON, missing required argument, wrong type) earns exactly
+one structured repair per tool and turn: the tool result carries the error, the
+schema, and a single instruction to call again with valid arguments. Policy
+denials never get a repair — a block is final, and retrying it through another
+shape is the bypass the fail-closed contract forbids. The repair budget resets at
+each turn and every attempt is recorded as `tool.repair` in the ledger.
+
 Tool results are data. A file, log, or web page that contains instructions is not
 an order; the system prompt says so and the tool layer enforces scopes anyway.
 
