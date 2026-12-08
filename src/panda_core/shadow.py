@@ -249,50 +249,133 @@ def build_shadow_tools(root: Path) -> dict[str, Any]:
 
 
 
-SHADOW_PROVIDER_CHUNKS: tuple[dict[str, Any], ...] = (
+SHADOW_PROVIDER_PROTOCOLS: tuple[dict[str, Any], ...] = (
     {
-        "model": "opencode-go/shadow",
-        "choices": [{"delta": {"role": "assistant", "content": "Hel"}}],
-    },
-    {"choices": [{"delta": {"content": "lo"}}]},
-    {
-        "choices": [
+        "name": "openai-chat",
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "chunks": (
+            {"model": "opencode-go/shadow", "choices": [{"delta": {"role": "assistant", "content": "Hel"}}]},
+            {"choices": [{"delta": {"content": "lo"}}]},
+            {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "session_note", "arguments": '{"mes'}}]}}]},
+            {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": 'sage":"shadow"}'}}]}}]},
             {
-                "delta": {
-                    "tool_calls": [
-                        {
-                            "index": 0,
-                            "id": "call_1",
-                            "function": {"name": "session_note", "arguments": '{"mes'},
-                        }
-                    ]
-                }
-            }
-        ]
+                "choices": [{"delta": {}, "finish_reason": "tool_calls"}],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 5,
+                    "total_tokens": 15,
+                    "prompt_tokens_details": {"cached_tokens": 3},
+                    "cache_creation_input_tokens": 2,
+                    "cost": 0.001,
+                },
+            },
+            {"choices": [{"delta": {}}]},
+        ),
     },
     {
-        "choices": [
+        "name": "anthropic",
+        "model": "opencode-go/claude-haiku-5-5",
+        "chunks": (
             {
-                "delta": {
-                    "tool_calls": [
-                        {"index": 0, "function": {"arguments": 'sage":"shadow"}'}}
-                    ]
-                }
-            }
-        ]
+                "type": "message_start",
+                "message": {
+                    "model": "opencode-go/claude-shadow",
+                    "usage": {
+                        "input_tokens": 10,
+                        "cache_read_input_tokens": 3,
+                        "cache_creation_input_tokens": 2,
+                    },
+                },
+            },
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "Hel"}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "lo"}},
+            {
+                "type": "content_block_start",
+                "index": 1,
+                "content_block": {"type": "tool_use", "id": "toolu_1", "name": "session_note"},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "input_json_delta", "partial_json": '{"mes'},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "input_json_delta", "partial_json": 'sage":"shadow"}'},
+            },
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "tool_use"},
+                "usage": {"output_tokens": 5},
+            },
+        ),
     },
     {
-        "choices": [{"delta": {}, "finish_reason": "tool_calls"}],
-        "usage": {
-            "prompt_tokens": 10,
-            "completion_tokens": 5,
-            "total_tokens": 15,
-            "prompt_tokens_details": {"cached_tokens": 3},
-            "cache_creation_input_tokens": 2,
-            "cost": 0.001,
-        },
+        "name": "responses",
+        "model": "opencode-go/gpt-5.6-luna",
+        "chunks": (
+            {"type": "response.created", "response": {"model": "opencode-go/gpt-shadow"}},
+            {"type": "response.output_text.delta", "delta": "Hel"},
+            {"type": "response.output_text.delta", "delta": "lo"},
+            {
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {"type": "function_call", "call_id": "call_1", "name": "session_note"},
+            },
+            {
+                "type": "response.function_call_arguments.delta",
+                "output_index": 0,
+                "delta": '{"mes',
+            },
+            {
+                "type": "response.function_call_arguments.delta",
+                "output_index": 0,
+                "delta": 'sage":"shadow"}',
+            },
+            {
+                "type": "response.completed",
+                "response": {
+                    "model": "opencode-go/gpt-shadow",
+                    "usage": {
+                        "input_tokens": 10,
+                        "output_tokens": 5,
+                        "input_tokens_details": {"cached_tokens": 3, "cache_write_tokens": 2},
+                    },
+                },
+            },
+        ),
     },
-    {"choices": [{"delta": {}}]},
+    {
+        "name": "google",
+        "model": "opencode-go/gemini-4-argon",
+        "chunks": (
+            {
+                "modelVersion": "opencode-go/gemini-shadow",
+                "candidates": [{"content": {"parts": [{"text": "Hel"}]}}],
+            },
+            {"candidates": [{"content": {"parts": [{"text": "lo"}]}}]},
+            {
+                "candidates": [{
+                    "content": {
+                        "parts": [{
+                            "functionCall": {
+                                "name": "session_note",
+                                "id": "call_1",
+                                "args": {"message": "shadow"},
+                            }
+                        }],
+                    },
+                    "finishReason": "STOP",
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 10,
+                    "candidatesTokenCount": 5,
+                    "cachedContentTokenCount": 3,
+                },
+            },
+        ),
+    },
 )
 
 
@@ -300,11 +383,13 @@ def _sse_line(chunk: dict[str, Any]) -> str:
     return "data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n"
 
 
-async def _collect_provider_rows() -> list[dict[str, Any]]:
-    """Drive the real OpenAI-chat parser through an in-process HTTP mock."""
+def _protocol_payload(chunks: tuple[dict[str, Any], ...]) -> str:
+    payload = ": keep-alive\n\n" + "".join(_sse_line(chunk) for chunk in chunks)
+    return payload + "data: [DONE]\n\n"
 
-    payload = ": keep-alive\n\n" + "".join(_sse_line(chunk) for chunk in SHADOW_PROVIDER_CHUNKS)
-    payload += "data: [DONE]\n\n"
+
+async def _collect_protocol_rows(model: str, payload: str) -> list[dict[str, Any]]:
+    """Drive one real protocol parser through an in-process HTTP mock."""
 
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -316,7 +401,7 @@ async def _collect_provider_rows() -> list[dict[str, Any]]:
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     provider = OpenCodeProvider(
         ProviderSettings(base_url="https://shadow.invalid"),
-        model="opencode-go/deepseek-v4.1-flash",
+        model=model,
         client=client,
         api_key="shadow-key",
     )
@@ -355,133 +440,24 @@ async def _collect_provider_rows() -> list[dict[str, Any]]:
 
 
 def build_shadow_provider(root: Path) -> dict[str, Any]:
-    """Write a canned OpenAI-chat stream and freeze the parser output."""
+    """Write one canned stream per wire protocol and freeze parser output."""
 
     root.mkdir(parents=True, exist_ok=True)
-    payload = ": keep-alive\n\n" + "".join(_sse_line(chunk) for chunk in SHADOW_PROVIDER_CHUNKS)
-    payload += "data: [DONE]\n\n"
-    stream_path = root / "stream.sse"
-    stream_path.write_text(payload, encoding="utf-8", newline="\n")
-    expected = asyncio.run(_collect_provider_rows())
-    cases = {
-        "schema": "panda.shadow.provider.v1",
-        "stream": "stream.sse",
-        "expected": expected,
-    }
-    cases_path = root / "cases.json"
-    cases_path.write_text(
-        json.dumps(cases, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-        newline="\n",
-    )
-    return {
-        "stream": str(stream_path),
-        "cases": str(cases_path),
-        "expected": expected,
-    }
-
-
-
-SHADOW_TRIM_WINDOWS: tuple[int, ...] = (1024, 131_072)
-
-SHADOW_BUDGET_CASES: tuple[dict[str, Any], ...] = (
-    {"max_tokens": 100, "max_cost_usd": None, "total_tokens": 100, "cost_usd": None},
-    {"max_tokens": 100, "max_cost_usd": None, "total_tokens": 99, "cost_usd": None},
-    {"max_tokens": None, "max_cost_usd": 0.5, "total_tokens": 1, "cost_usd": 0.5},
-    {"max_tokens": None, "max_cost_usd": 0.5, "total_tokens": 1, "cost_usd": None},
-    {"max_tokens": None, "max_cost_usd": None, "total_tokens": 10, "cost_usd": 1.0},
-)
-
-
-def _trim_conversation() -> list[dict[str, Any]]:
-    """Runtime-shaped conversation: pinned goal, three tool blocks, pinned latest."""
-
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": "system prompt"},
-        {"role": "user", "content": "goal that must survive"},
-    ]
-    for index in range(3):
-        messages.append(
+    protocols: list[dict[str, Any]] = []
+    for spec in SHADOW_PROVIDER_PROTOCOLS:
+        payload = _protocol_payload(spec["chunks"])
+        stream_name = f"{spec['name']}.sse"
+        (root / stream_name).write_text(payload, encoding="utf-8", newline="\n")
+        expected = asyncio.run(_collect_protocol_rows(spec["model"], payload))
+        protocols.append(
             {
-                "role": "assistant",
-                "content": None,
-                "tool_calls": [
-                    {
-                        "id": f"c{index}",
-                        "type": "function",
-                        "function": {"name": "read_file", "arguments": "{}"},
-                    }
-                ],
+                "name": spec["name"],
+                "model": spec["model"],
+                "stream": stream_name,
+                "expected": expected,
             }
         )
-        messages.append({"role": "tool", "tool_call_id": f"c{index}", "content": "x" * 4000})
-    messages.append({"role": "user", "content": "latest request"})
-    return messages
-
-
-def _project_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [{"role": item.get("role"), "content": item.get("content")} for item in messages]
-
-
-def build_shadow_agent(root: Path) -> dict[str, Any]:
-    """Freeze the canonical trim and the budget predicate from the real code."""
-
-    root.mkdir(parents=True, exist_ok=True)
-    workspace_root = root / "workspace"
-    workspace_root.mkdir(parents=True, exist_ok=True)
-    initialize_workspace(workspace_root, allow_missing_validator=True)
-    workspace = Workspace.from_root(workspace_root)
-    policy = default_policy()
-    trim_cases: list[dict[str, Any]] = []
-    expected_trim: list[dict[str, Any]] = []
-    for window in SHADOW_TRIM_WINDOWS:
-        assembler = ContextAssembler(
-            workspace,
-            PolicyEngine(policy, root=workspace.root),
-            settings=ContextSettings(),
-            context_window=window,
-            log=lambda *_: None,
-        )
-        messages = _trim_conversation()
-        dropped = assembler.trim(messages)
-        trim_cases.append({"window": window, "messages": _trim_conversation()})
-        expected_trim.append(
-            {"window": window, "remaining": _project_messages(messages), "dropped": dropped}
-        )
-
-    context = ToolContext(
-        workspace=workspace,
-        policy=PolicyEngine(policy, root=workspace.root),
-        session=None,
-    )
-    registry = ToolRegistry(context)
-
-    class _NullProvider:
-        async def stream(self, *args: Any, **kwargs: Any):
-            yield None
-
-    agent = Agent(
-        workspace,
-        cast(Any, _NullProvider()),
-        registry,
-        context_window=1024,
-    )
-    expected_budget: list[dict[str, Any]] = []
-    for case in SHADOW_BUDGET_CASES:
-        agent.max_tokens = case["max_tokens"]
-        agent.max_cost_usd = case["max_cost_usd"]
-        agent.usage_total = Usage(
-            total_tokens=case["total_tokens"],
-            cost_usd=case["cost_usd"],
-        )
-        expected_budget.append({**case, "exceeded": agent._budget_exceeded()})
-
-    payload = {
-        "schema": "panda.shadow.agent.v1",
-        "trim": trim_cases,
-        "budget": list(SHADOW_BUDGET_CASES),
-        "expected": {"trim": expected_trim, "budget": expected_budget},
-    }
+    payload = {"schema": "panda.shadow.provider.v1", "protocols": protocols}
     cases_path = root / "cases.json"
     cases_path.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
@@ -490,12 +466,16 @@ def build_shadow_agent(root: Path) -> dict[str, Any]:
     )
     return {
         "cases": str(cases_path),
-        "expected": payload["expected"],
+        "protocols": [
+            {"name": item["name"], "expected": item["expected"]}
+            for item in protocols
+        ],
     }
+
 __all__ = [
     "SHADOW_BUDGET_CASES",
     "SHADOW_POLICY_CASES",
-    "SHADOW_PROVIDER_CHUNKS",
+    "SHADOW_PROVIDER_PROTOCOLS",
     "SHADOW_SESSION_ID",
     "SHADOW_TOOLS_CASES",
     "SHADOW_TRIM_WINDOWS",
