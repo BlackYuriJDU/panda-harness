@@ -116,7 +116,7 @@ def test_agent_shadow_corpus_is_deterministic(tmp_path: Path) -> None:
         "latest request",
     ]
     assert trim[1]["dropped"] == 0
-    assert len(trim[1]["remaining"]) == 8
+    assert len(trim[1]["remaining"]) == 9
     budget = expected["budget"]
     assert len(budget) == len(SHADOW_BUDGET_CASES)
     assert [case["exceeded"] for case in budget] == [True, False, True, False, False]
