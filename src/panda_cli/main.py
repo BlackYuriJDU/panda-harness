@@ -206,6 +206,11 @@ def init_command(
     validator: str | None = typer.Option(
         None, "--validator", help="Validator path relative to the root."
     ),
+    scaffold: bool = typer.Option(
+        False,
+        "--scaffold",
+        help="Create a minimal validator and studies/INDEX.md when they are missing.",
+    ),
     allow_missing_validator: bool = typer.Option(
         False, "--allow-missing-validator", help="Initialize even if the validator is absent."
     ),
@@ -232,6 +237,7 @@ def init_command(
         _root_value(root),
         model=model,
         validator=validator,
+        scaffold=scaffold,
         allow_missing_validator=allow_missing_validator,
         force=force,
         dry_run=dry_run,
@@ -244,6 +250,52 @@ def init_command(
     else:
         render.banner(__version__)
         render.init_panel(result)
+
+
+@app.command("setup")
+@handle
+def setup_command(
+    root: Path | None = typer.Option(None, "--root", "-r", help="Workspace root (default: cwd)."),
+    model: str | None = typer.Option(
+        None, "--model", help="Provider model id (opencode-go/<model>)."
+    ),
+    no_input: bool = typer.Option(False, "--no-input", help="Never prompt; use defaults."),
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+) -> None:
+    from panda_core.config import default_config, load_config
+    from panda_core.setup import run_setup
+
+    target = _root_value(root)
+    chosen = model
+    if chosen is None and not no_input:
+        default_model = default_config().model
+        config_path = target / ".panda" / "config.json"
+        if config_path.is_file():
+            with contextlib.suppress(ConfigError):
+                default_model = load_config(config_path).model
+        chosen = typer.prompt("Model", default=default_model)
+
+    ask_key = None
+    if not no_input:
+
+        def ask_key(env_name: str) -> str:
+            return typer.prompt(
+                f"{env_name} (empty to skip; run `panda auth set` later)",
+                default="",
+                hide_input=True,
+            )
+
+    result = run_setup(target, model=chosen, no_input=no_input, ask_key=ask_key)
+    if json_output:
+        render.print_json(result.to_dict())
+    else:
+        render.banner(__version__)
+        typer.echo(f"workspace: {result.root}")
+        typer.echo(f"model: {result.model}")
+        typer.echo(f"auth: {result.auth_source}")
+        render.doctor_report(result.doctor)
+    if not result.doctor.ok:
+        raise typer.Exit(code=1)
 
 
 @auth_app.command("set")

@@ -71,3 +71,90 @@ jobs:
         with:
           name: dist
           path: dist/
+
+  clean-room:
+    name: Clean-room setup
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Build wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --wheel
+
+      - name: Install into a clean venv
+        run: |
+          python -m venv "$RUNNER_TEMP/clean"
+          "$RUNNER_TEMP/clean/bin/pip" install --upgrade pip
+          "$RUNNER_TEMP/clean/bin/pip" install dist/*.whl
+
+      - name: First run from an empty directory
+        run: |
+          mkdir -p "$RUNNER_TEMP/corpus"
+          "$RUNNER_TEMP/clean/bin/panda" setup --root "$RUNNER_TEMP/corpus" --no-input --json | tee "$RUNNER_TEMP/setup.json"
+          "$RUNNER_TEMP/clean/bin/panda" doctor --root "$RUNNER_TEMP/corpus" --json | tee "$RUNNER_TEMP/doctor.json"
+          python - <<'PY'
+          import json, os, pathlib
+          setup = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "setup.json").read_text())
+          doctor = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "doctor.json").read_text())
+          assert setup["ok"] is True, setup
+          assert doctor["ok"] is True, doctor
+          print("clean-room:", {"model": setup["model"], "auth": setup["auth_source"], "checks": doctor["summary"]})
+          PY
+
+  rust-spike:
+    name: Rust spike (R2)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Toolchain
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Test
+        working-directory: spike-rust
+        run: cargo test --release
+
+      - name: Build
+        working-directory: spike-rust
+        run: cargo build --release
+
+      - name: Run spike and Python bench side by side
+        run: |
+          mkdir -p "$RUNNER_TEMP/spike"
+          ./spike-rust/target/release/panda-spike --root "$RUNNER_TEMP/spike" --json | tee "$RUNNER_TEMP/rust.json"
+          python -m pip install -e .
+          panda bench --case tool-loop --json | tee "$RUNNER_TEMP/python.json"
+          python - <<'PY'
+          import json, os, pathlib
+          rust = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "rust.json").read_text())
+          bench = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "python.json").read_text())
+          case = bench["cases"][0]
+          assert rust["verify_ok"] is True, rust
+          assert rust["status"] == case["status"] == "completed", (rust, case)
+          assert rust["steps"] == case["steps"] == 3, (rust, case)
+          assert rust["tool_calls"] == case["tool_calls"] == 2, (rust, case)
+          print("parity:", {
+              "rust": {key: rust[key] for key in ("boot_ms", "rss_mb", "wall_ms", "steps", "tool_calls")},
+              "python": {key: case[key] for key in ("steps", "tool_calls", "prompt_tokens")},
+          })
+          PY
