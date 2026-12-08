@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- TRUST-001: a workspace `.panda/config.json` can no longer redirect the
+  provider. `provider.base_url` must be the official `https://opencode.ai/...`
+  endpoint and `provider.api_key_env` must be `OPENCODE_API_KEY`; anything else
+  is rejected with exit `2` before any request, so a third-party corpus cannot
+  collect an environment variable.
+
 ### Added
 
 - `panda bench`: offline benchmark of the harness (scripted provider, modeled
