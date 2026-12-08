@@ -192,8 +192,9 @@ jobs:
 
       - name: Shadow diff (tools layer)
         run: |
+          set -o pipefail
           python scripts/shadow_tools.py --out "$RUNNER_TEMP/tools" > "$RUNNER_TEMP/tools_python.json"
-          ./spike-rust/target/release/panda-spike --shadow-tools "$RUNNER_TEMP/tools" > "$RUNNER_TEMP/tools_rust.json"
+          ./spike-rust/target/release/panda-spike --shadow-tools "$RUNNER_TEMP/tools" | tee "$RUNNER_TEMP/tools_rust.json"
           python - <<'PY'
           import json, os, pathlib
           python_side = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "tools_python.json").read_text())["expected"]

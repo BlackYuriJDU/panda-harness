@@ -54,6 +54,11 @@ fn main() {
         match shadow_tools::shadow_tools(&directory) {
             Ok(shadow) => {
                 let ok = shadow.mismatches.is_empty();
+                if !ok {
+                    for mismatch in &shadow.mismatches {
+                        eprintln!("mismatch: {mismatch}");
+                    }
+                }
                 let payload = json!({
                     "ok": ok,
                     "mismatches": shadow.mismatches,

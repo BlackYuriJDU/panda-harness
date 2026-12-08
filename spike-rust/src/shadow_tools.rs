@@ -201,7 +201,12 @@ fn collect(base: &Path, segments: &[&str], out: &mut Vec<PathBuf>, limit: usize)
 }
 
 fn failure(tool: &str, message: &str) -> (bool, String, Value) {
-    let data = json!({"ok": false, "tool": tool, "error": message});
+    let data = json!({
+        "ok": false,
+        "tool": tool,
+        "error": message,
+        "code": "invalid_input",
+    });
     (
         false,
         serde_json::to_string(&data).unwrap_or_default(),
