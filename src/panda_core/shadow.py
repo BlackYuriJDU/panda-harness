@@ -11,14 +11,23 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 
-from panda_core.config import ProviderSettings
+from panda_core.agent import Agent
+from panda_core.config import ContextSettings, ProviderSettings
+from panda_core.context import ContextAssembler
 from panda_core.init import initialize_workspace
 from panda_core.policy import PolicyEngine, default_policy, load_policy_or_default
-from panda_core.provider import DoneEvent, OpenCodeProvider, TextDelta, ToolCallDelta, UsageEvent
+from panda_core.provider import (
+    DoneEvent,
+    OpenCodeProvider,
+    TextDelta,
+    ToolCallDelta,
+    Usage,
+    UsageEvent,
+)
 from panda_core.session import SessionLog
 from panda_core.tools import ToolContext, ToolRegistry
 from panda_core.workspace import Workspace
@@ -372,11 +381,126 @@ def build_shadow_provider(root: Path) -> dict[str, Any]:
     }
 
 
+
+SHADOW_TRIM_WINDOWS: tuple[int, ...] = (1024, 131_072)
+
+SHADOW_BUDGET_CASES: tuple[dict[str, Any], ...] = (
+    {"max_tokens": 100, "max_cost_usd": None, "total_tokens": 100, "cost_usd": None},
+    {"max_tokens": 100, "max_cost_usd": None, "total_tokens": 99, "cost_usd": None},
+    {"max_tokens": None, "max_cost_usd": 0.5, "total_tokens": 1, "cost_usd": 0.5},
+    {"max_tokens": None, "max_cost_usd": 0.5, "total_tokens": 1, "cost_usd": None},
+    {"max_tokens": None, "max_cost_usd": None, "total_tokens": 10, "cost_usd": 1.0},
+)
+
+
+def _trim_conversation() -> list[dict[str, Any]]:
+    """Runtime-shaped conversation: pinned goal, three tool blocks, pinned latest."""
+
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": "system prompt"},
+        {"role": "user", "content": "goal that must survive"},
+    ]
+    for index in range(3):
+        messages.append(
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": f"c{index}",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": "{}"},
+                    }
+                ],
+            }
+        )
+        messages.append({"role": "tool", "tool_call_id": f"c{index}", "content": "x" * 1200})
+    messages.append({"role": "user", "content": "latest request"})
+    return messages
+
+
+def _project_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{"role": item.get("role"), "content": item.get("content")} for item in messages]
+
+
+def build_shadow_agent(root: Path) -> dict[str, Any]:
+    """Freeze the canonical trim and the budget predicate from the real code."""
+
+    root.mkdir(parents=True, exist_ok=True)
+    workspace_root = root / "workspace"
+    workspace_root.mkdir(parents=True, exist_ok=True)
+    initialize_workspace(workspace_root, allow_missing_validator=True)
+    workspace = Workspace.from_root(workspace_root)
+    policy = default_policy()
+    trim_cases: list[dict[str, Any]] = []
+    expected_trim: list[dict[str, Any]] = []
+    for window in SHADOW_TRIM_WINDOWS:
+        assembler = ContextAssembler(
+            workspace,
+            PolicyEngine(policy, root=workspace.root),
+            settings=ContextSettings(),
+            context_window=window,
+            log=lambda *_: None,
+        )
+        messages = _trim_conversation()
+        dropped = assembler.trim(messages)
+        trim_cases.append({"window": window, "messages": _trim_conversation()})
+        expected_trim.append(
+            {"window": window, "remaining": _project_messages(messages), "dropped": dropped}
+        )
+
+    context = ToolContext(
+        workspace=workspace,
+        policy=PolicyEngine(policy, root=workspace.root),
+        session=None,
+    )
+    registry = ToolRegistry(context)
+
+    class _NullProvider:
+        async def stream(self, *args: Any, **kwargs: Any):
+            if False:
+                yield None
+
+    agent = Agent(
+        workspace,
+        cast(Any, _NullProvider()),
+        registry,
+        context_window=1024,
+    )
+    expected_budget: list[dict[str, Any]] = []
+    for case in SHADOW_BUDGET_CASES:
+        agent.max_tokens = case["max_tokens"]
+        agent.max_cost_usd = case["max_cost_usd"]
+        agent.usage_total = Usage(
+            total_tokens=case["total_tokens"],
+            cost_usd=case["cost_usd"],
+        )
+        expected_budget.append({**case, "exceeded": agent._budget_exceeded()})
+
+    payload = {
+        "schema": "panda.shadow.agent.v1",
+        "trim": trim_cases,
+        "budget": list(SHADOW_BUDGET_CASES),
+        "expected": {"trim": expected_trim, "budget": expected_budget},
+    }
+    cases_path = root / "cases.json"
+    cases_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    return {
+        "cases": str(cases_path),
+        "expected": payload["expected"],
+    }
 __all__ = [
+    "SHADOW_BUDGET_CASES",
     "SHADOW_POLICY_CASES",
     "SHADOW_PROVIDER_CHUNKS",
     "SHADOW_SESSION_ID",
     "SHADOW_TOOLS_CASES",
+    "SHADOW_TRIM_WINDOWS",
+    "build_shadow_agent",
     "build_shadow_policy",
     "build_shadow_provider",
     "build_shadow_session",

@@ -5,9 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 
 from panda_core.shadow import (
+    SHADOW_BUDGET_CASES,
     SHADOW_PROVIDER_CHUNKS,
     SHADOW_SESSION_ID,
     SHADOW_TOOLS_CASES,
+    build_shadow_agent,
     build_shadow_policy,
     build_shadow_provider,
     build_shadow_session,
@@ -99,3 +101,23 @@ def test_provider_shadow_corpus_is_deterministic(tmp_path: Path) -> None:
     ]
     assert len(SHADOW_PROVIDER_CHUNKS) == 6
     assert built["expected"] == build_shadow_provider(tmp_path / "provider2")["expected"]
+
+
+def test_agent_shadow_corpus_is_deterministic(tmp_path: Path) -> None:
+    built = build_shadow_agent(tmp_path / "agent")
+    expected = built["expected"]
+    trim = expected["trim"]
+    assert [case["window"] for case in trim] == [1024, 131_072]
+    assert trim[0]["dropped"] == 6
+    assert [item["role"] for item in trim[0]["remaining"]] == ["system", "user", "user"]
+    assert [item["content"] for item in trim[0]["remaining"]] == [
+        "system prompt",
+        "goal that must survive",
+        "latest request",
+    ]
+    assert trim[1]["dropped"] == 0
+    assert len(trim[1]["remaining"]) == 8
+    budget = expected["budget"]
+    assert len(budget) == len(SHADOW_BUDGET_CASES)
+    assert [case["exceeded"] for case in budget] == [True, False, True, False, False]
+    assert built["expected"] == build_shadow_agent(tmp_path / "agent2")["expected"]
