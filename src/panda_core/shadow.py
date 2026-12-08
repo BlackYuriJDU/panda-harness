@@ -8,14 +8,35 @@ output, diff must be zero before any flip.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
 
-from panda_core.policy import PolicyEngine, default_policy
+from panda_core.init import initialize_workspace
+from panda_core.policy import PolicyEngine, default_policy, load_policy_or_default
 from panda_core.session import SessionLog
+from panda_core.tools import ToolContext, ToolRegistry
+from panda_core.workspace import Workspace
 
 SHADOW_SESSION_ID = "s_shadow_000001"
+
+SHADOW_TOOLS_CASES: tuple[tuple[str, dict[str, Any]], ...] = (
+    ("read_file", {"path": "corpus/studies/a.md"}),
+    ("read_file", {"path": "corpus/studies/a.md", "start_line": 2, "max_lines": 2}),
+    ("read_file", {"path": "missing.md"}),
+    ("read_file", {"path": "../outside.txt"}),
+    ("list_files", {"pattern": "corpus/studies/*.md"}),
+    ("list_files", {"pattern": "*.md"}),
+    ("list_files", {"pattern": "../bad"}),
+)
+
+SHADOW_TOOL_FILES: dict[str, str] = {
+    "corpus/studies/a.md": "# A\nline two\nline three\nline four\n",
+    "corpus/studies/b.md": "# B\nonly line\n",
+    "README.md": "# Shadow workspace\n",
+    ".panda/ignored.jsonl": "{}\n",
+}
 
 # No shell/git cases here: those go through structure-aware tokens in Python,
 # which is the next rung inside the policy layer. This rung freezes rule order,
@@ -148,10 +169,72 @@ def build_shadow_policy(root: Path) -> dict[str, Any]:
     }
 
 
+def _normalized(value: Any, root: Path) -> Any:
+    if isinstance(value, str):
+        return value.replace(str(root), "<workspace>").replace(root.as_posix(), "<workspace>")
+    if isinstance(value, dict):
+        return {key: _normalized(item, root) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_normalized(item, root) for item in value]
+    return value
+
+
+def build_shadow_tools(root: Path) -> dict[str, Any]:
+    """Build a deterministic workspace and freeze read_file/list_files outputs."""
+
+    workspace_root = root / "workspace"
+    for relative, content in SHADOW_TOOL_FILES.items():
+        path = workspace_root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8", newline="\n")
+    initialize_workspace(workspace_root, allow_missing_validator=True)
+    workspace = Workspace.from_root(workspace_root)
+    policy, _ = load_policy_or_default(workspace.policy_path)
+    context = ToolContext(
+        workspace=workspace,
+        policy=PolicyEngine(policy, root=workspace.root),
+        session=None,
+    )
+    registry = ToolRegistry(context)
+    expected: list[dict[str, Any]] = []
+    for tool, arguments in SHADOW_TOOLS_CASES:
+        result = asyncio.run(registry.call(tool, arguments))
+        expected.append(
+            {
+                "tool": tool,
+                "arguments": arguments,
+                "ok": result.ok,
+                "content": _normalized(result.content, workspace.root),
+                "data": _normalized(result.data, workspace.root),
+            }
+        )
+    payload = {
+        "schema": "panda.shadow.tools.v1",
+        "cases": [
+            {"tool": tool, "arguments": arguments}
+            for tool, arguments in SHADOW_TOOLS_CASES
+        ],
+        "expected": expected,
+    }
+    cases_path = root / "cases.json"
+    cases_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    return {
+        "cases": str(cases_path),
+        "workspace": str(workspace_root),
+        "expected": expected,
+    }
+
+
 __all__ = [
     "SHADOW_POLICY_CASES",
     "SHADOW_SESSION_ID",
+    "SHADOW_TOOLS_CASES",
     "build_shadow_policy",
     "build_shadow_session",
+    "build_shadow_tools",
     "normalized",
 ]
