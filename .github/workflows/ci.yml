@@ -179,8 +179,9 @@ jobs:
 
       - name: Shadow diff (policy layer)
         run: |
+          set -o pipefail
           python scripts/shadow_policy.py --out "$RUNNER_TEMP/policy" > "$RUNNER_TEMP/policy_python.json"
-          ./spike-rust/target/release/panda-spike --shadow-policy "$RUNNER_TEMP/policy" > "$RUNNER_TEMP/policy_rust.json"
+          ./spike-rust/target/release/panda-spike --shadow-policy "$RUNNER_TEMP/policy" | tee "$RUNNER_TEMP/policy_rust.json"
           python - <<'PY'
           import json, os, pathlib
           python_side = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "policy_python.json").read_text())["expected"]

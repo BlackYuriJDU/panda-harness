@@ -80,6 +80,11 @@ fn main() {
         match policy::shadow_policy(&directory) {
             Ok(shadow) => {
                 let ok = shadow.mismatches.is_empty();
+                if !ok {
+                    for mismatch in &shadow.mismatches {
+                        eprintln!("mismatch: {mismatch}");
+                    }
+                }
                 let payload = json!({
                     "ok": ok,
                     "mismatches": shadow.mismatches,
