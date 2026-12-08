@@ -1,6 +1,6 @@
 //! CLI shadow (R3): version source of truth and usage-error exit code.
 
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::path::Path;
 
 pub const VERSION_FILE: &str = "src/panda_core/version.py";
@@ -92,8 +92,7 @@ mod tests {
 
     #[test]
     fn prints_the_same_shape_as_panda_version() {
-        let version = parse_version("__version__ = "9.9.9"
-").expect("version");
+        let version = parse_version("__version__ = \"9.9.9\"\n").expect("version");
         assert_eq!(format!("panda {version}"), "panda 9.9.9");
     }
 }
