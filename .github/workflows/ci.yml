@@ -242,3 +242,29 @@ jobs:
           assert rust_side["budgets"] == python_expected["budget"], (rust_side["budgets"], python_expected["budget"])
           print("shadow agent parity:", {"trim_cases": len(rust_side["trims"]), "budget_cases": len(rust_side["budgets"])})
           PY
+
+      - name: Shadow diff (CLI contract)
+        run: |
+          set -o pipefail
+          python scripts/shadow_cli.py --out "$RUNNER_TEMP/cli" > "$RUNNER_TEMP/cli_python.json"
+          ./spike-rust/target/release/panda-spike --shadow-cli "$RUNNER_TEMP/cli" | tee "$RUNNER_TEMP/cli_rust.json"
+          PY_VERSION=$(panda version)
+          RUST_VERSION=$(./spike-rust/target/release/panda-spike --cli-version)
+          test "$PY_VERSION" = "$RUST_VERSION"
+          set +e
+          panda definitely-not-a-command > /dev/null 2>&1
+          PY_EXIT=$?
+          ./spike-rust/target/release/panda-spike --definitely-not-a-flag > /dev/null 2>&1
+          RUST_EXIT=$?
+          set -e
+          test "$PY_EXIT" = "2"
+          test "$RUST_EXIT" = "2"
+          python - <<'PY'
+          import json, os, pathlib
+          python_side = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "cli_python.json").read_text())["expected"]
+          rust_side = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "cli_rust.json").read_text())
+          assert rust_side["ok"] is True, rust_side["mismatches"]
+          assert python_side["version"]["exit"] == 0
+          assert python_side["usage_error"]["exit"] == 2
+          print("shadow cli parity:", {"version": rust_side["version"], "usage_exit": 2})
+          PY
