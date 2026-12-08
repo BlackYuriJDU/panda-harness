@@ -458,8 +458,7 @@ def build_shadow_agent(root: Path) -> dict[str, Any]:
 
     class _NullProvider:
         async def stream(self, *args: Any, **kwargs: Any):
-            if False:
-                yield None
+            yield None
 
     agent = Agent(
         workspace,
