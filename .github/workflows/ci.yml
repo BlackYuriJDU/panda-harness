@@ -227,3 +227,18 @@ jobs:
           assert rust_side["events"] == python_side, (rust_side["events"], python_side)
           print("shadow provider parity:", {"events": len(python_side)})
           PY
+
+      - name: Shadow diff (agent layer)
+        run: |
+          set -o pipefail
+          python scripts/shadow_agent.py --out "$RUNNER_TEMP/agent" > "$RUNNER_TEMP/agent_python.json"
+          ./spike-rust/target/release/panda-spike --shadow-agent "$RUNNER_TEMP/agent" | tee "$RUNNER_TEMP/agent_rust.json"
+          python - <<'PY'
+          import json, os, pathlib
+          python_expected = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "agent_python.json").read_text())["expected"]
+          rust_side = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "agent_rust.json").read_text())
+          assert rust_side["ok"] is True, rust_side["mismatches"]
+          assert rust_side["trims"] == python_expected["trim"], (rust_side["trims"], python_expected["trim"])
+          assert rust_side["budgets"] == python_expected["budget"], (rust_side["budgets"], python_expected["budget"])
+          print("shadow agent parity:", {"trim_cases": len(rust_side["trims"]), "budget_cases": len(rust_side["budgets"])})
+          PY
