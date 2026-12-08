@@ -13,8 +13,12 @@ import json
 from pathlib import Path
 from typing import Any
 
+import httpx
+
+from panda_core.config import ProviderSettings
 from panda_core.init import initialize_workspace
 from panda_core.policy import PolicyEngine, default_policy, load_policy_or_default
+from panda_core.provider import DoneEvent, OpenCodeProvider, TextDelta, ToolCallDelta, UsageEvent
 from panda_core.session import SessionLog
 from panda_core.tools import ToolContext, ToolRegistry
 from panda_core.workspace import Workspace
@@ -235,11 +239,146 @@ def build_shadow_tools(root: Path) -> dict[str, Any]:
     }
 
 
+
+SHADOW_PROVIDER_CHUNKS: tuple[dict[str, Any], ...] = (
+    {
+        "model": "opencode-go/shadow",
+        "choices": [{"delta": {"role": "assistant", "content": "Hel"}}],
+    },
+    {"choices": [{"delta": {"content": "lo"}}]},
+    {
+        "choices": [
+            {
+                "delta": {
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": "call_1",
+                            "function": {"name": "session_note", "arguments": '{"mes'},
+                        }
+                    ]
+                }
+            }
+        ]
+    },
+    {
+        "choices": [
+            {
+                "delta": {
+                    "tool_calls": [
+                        {"index": 0, "function": {"arguments": 'sage":"shadow"}'}}
+                    ]
+                }
+            }
+        ]
+    },
+    {
+        "choices": [{"delta": {}, "finish_reason": "tool_calls"}],
+        "usage": {
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "total_tokens": 15,
+            "prompt_tokens_details": {"cached_tokens": 3},
+            "cache_creation_input_tokens": 2,
+            "cost": 0.001,
+        },
+    },
+    {"choices": [{"delta": {}}]},
+)
+
+
+def _sse_line(chunk: dict[str, Any]) -> str:
+    return "data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n"
+
+
+async def _collect_provider_rows() -> list[dict[str, Any]]:
+    """Drive the real OpenAI-chat parser through an in-process HTTP mock."""
+
+    payload = ": keep-alive\n\n" + "".join(_sse_line(chunk) for chunk in SHADOW_PROVIDER_CHUNKS)
+    payload += "data: [DONE]\n\n"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=payload.encode("utf-8"),
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = OpenCodeProvider(
+        ProviderSettings(base_url="https://shadow.invalid"),
+        model="opencode-go/deepseek-v4.1-flash",
+        client=client,
+        api_key="shadow-key",
+    )
+    rows: list[dict[str, Any]] = []
+    try:
+        async for event in provider.stream([{"role": "user", "content": "hi"}]):
+            if isinstance(event, TextDelta):
+                rows.append({"type": "text", "text": event.text})
+            elif isinstance(event, ToolCallDelta):
+                rows.append(
+                    {
+                        "type": "tool_delta",
+                        "index": event.index,
+                        "id": event.id,
+                        "name": event.name,
+                        "arguments": event.arguments,
+                    }
+                )
+            elif isinstance(event, UsageEvent):
+                rows.append({"type": "usage", **event.usage.to_dict()})
+            elif isinstance(event, DoneEvent):
+                rows.append(
+                    {
+                        "type": "done",
+                        "finish_reason": event.finish_reason,
+                        "model": event.model,
+                        "tool_calls": [
+                            {"id": call.id, "name": call.name, "arguments": call.arguments}
+                            for call in event.tool_calls
+                        ],
+                    }
+                )
+    finally:
+        await client.aclose()
+    return rows
+
+
+def build_shadow_provider(root: Path) -> dict[str, Any]:
+    """Write a canned OpenAI-chat stream and freeze the parser output."""
+
+    root.mkdir(parents=True, exist_ok=True)
+    payload = ": keep-alive\n\n" + "".join(_sse_line(chunk) for chunk in SHADOW_PROVIDER_CHUNKS)
+    payload += "data: [DONE]\n\n"
+    stream_path = root / "stream.sse"
+    stream_path.write_text(payload, encoding="utf-8", newline="\n")
+    expected = asyncio.run(_collect_provider_rows())
+    cases = {
+        "schema": "panda.shadow.provider.v1",
+        "stream": "stream.sse",
+        "expected": expected,
+    }
+    cases_path = root / "cases.json"
+    cases_path.write_text(
+        json.dumps(cases, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    return {
+        "stream": str(stream_path),
+        "cases": str(cases_path),
+        "expected": expected,
+    }
+
+
 __all__ = [
     "SHADOW_POLICY_CASES",
+    "SHADOW_PROVIDER_CHUNKS",
     "SHADOW_SESSION_ID",
     "SHADOW_TOOLS_CASES",
     "build_shadow_policy",
+    "build_shadow_provider",
     "build_shadow_session",
     "build_shadow_tools",
     "normalized",

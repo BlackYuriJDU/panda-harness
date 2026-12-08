@@ -213,3 +213,17 @@ jobs:
               assert as_json(rust["content"]) == as_json(python_row["content"]), (index, rust, python_row)
           print("shadow tools parity:", {"cases": len(python_side)})
           PY
+
+      - name: Shadow diff (provider layer)
+        run: |
+          set -o pipefail
+          python scripts/shadow_provider.py --out "$RUNNER_TEMP/provider" > "$RUNNER_TEMP/provider_python.json"
+          ./spike-rust/target/release/panda-spike --shadow-provider "$RUNNER_TEMP/provider" | tee "$RUNNER_TEMP/provider_rust.json"
+          python - <<'PY'
+          import json, os, pathlib
+          python_side = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "provider_python.json").read_text())["expected"]
+          rust_side = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "provider_rust.json").read_text())
+          assert rust_side["ok"] is True, rust_side["mismatches"]
+          assert rust_side["events"] == python_side, (rust_side["events"], python_side)
+          print("shadow provider parity:", {"events": len(python_side)})
+          PY

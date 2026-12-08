@@ -3,6 +3,7 @@
 
 mod policy;
 mod provider;
+mod provider_shadow;
 mod session;
 mod shadow_tools;
 mod tools;
@@ -45,11 +46,37 @@ struct Cli {
     /// R3 shadow mode: run read_file/list_files over the Python fixture.
     #[arg(long)]
     shadow_tools: Option<PathBuf>,
+    /// R3 shadow mode: parse the Python provider stream and print the diff.
+    #[arg(long)]
+    shadow_provider: Option<PathBuf>,
 }
 
 fn main() {
     let started = Instant::now();
     let cli = Cli::parse();
+    if let Some(directory) = cli.shadow_provider.clone() {
+        match provider_shadow::shadow_provider(&directory) {
+            Ok(shadow) => {
+                let ok = shadow.mismatches.is_empty();
+                if !ok {
+                    for mismatch in &shadow.mismatches {
+                        eprintln!("mismatch: {mismatch}");
+                    }
+                }
+                let payload = json!({
+                    "ok": ok,
+                    "mismatches": shadow.mismatches,
+                    "events": shadow.events,
+                });
+                println!("{}", serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into()));
+                std::process::exit(if ok { 0 } else { 4 });
+            }
+            Err(error) => {
+                eprintln!("provider shadow failed: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
     if let Some(directory) = cli.shadow_tools.clone() {
         match shadow_tools::shadow_tools(&directory) {
             Ok(shadow) => {
