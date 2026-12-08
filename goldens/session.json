@@ -55,6 +55,7 @@
     ],
     "turn.start": [
       "active_study",
+      "deadline_seconds",
       "max_steps",
       "model",
       "turn"

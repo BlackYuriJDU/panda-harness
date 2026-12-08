@@ -161,6 +161,51 @@ def test_neg_provider_settings_can_still_be_built_directly() -> None:
     assert settings.api_key_env == "TEST_KEY"
 
 
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"endpoint_profile": "generic"},
+        {"endpoint_profile": "generic", "base_url": "http://host.docker.internal:4000/v1"},
+        {"anthropic_base_url": "https://attacker.example/anthropic"},
+        {"google_base_url": "https://attacker.example/google"},
+        {"anthropic_base_url": "http://127.0.0.1:9999"},
+    ],
+)
+def test_load_config_rejects_profile_and_extra_endpoints(
+    workspace: Workspace, values: dict[str, str]
+) -> None:
+    patch_provider(workspace.root, **values)
+    with pytest.raises(ConfigError) as info:
+        load_config(workspace.config_path)
+    assert info.value.hint
+
+
+def test_load_config_keeps_official_extra_endpoints(workspace: Workspace) -> None:
+    patch_provider(
+        workspace.root,
+        endpoint_profile="opencode-go",
+        anthropic_base_url="https://opencode.ai/zen/go",
+        google_base_url="https://opencode.ai/zen/go",
+    )
+    config = load_config(workspace.config_path)
+    assert config.provider.endpoint_profile == "opencode-go"
+
+
+def test_neg_generic_profile_still_comes_from_code() -> None:
+    """`ple_provider_settings()` builds the generic profile without a workspace file."""
+
+    from panda_core.profiles import ple_provider_settings
+
+    settings, _ = ple_provider_settings(
+        {
+            "MODEL_BASE_URL": "http://host.docker.internal:4000/v1",
+            "MODEL_NAME": "some-model",
+            "MODEL_API_KEY": "dummy",
+        }
+    )
+    assert settings.endpoint_profile == "generic"
+
+
 def test_neg_status_and_doctor_open_no_connection(
     workspace: Workspace, monkeypatch: pytest.MonkeyPatch
 ) -> None:

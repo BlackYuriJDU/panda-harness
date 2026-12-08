@@ -34,13 +34,21 @@
       "standalone": "bool"
     },
     "provider": {
+      "anthropic_base_url": "null",
       "api_key_env": "str",
       "base_url": "str",
       "context_window": "int",
+      "effort": "null",
+      "endpoint_profile": "str",
+      "google_base_url": "null",
       "max_output_tokens": "int",
       "max_retries": "int",
+      "max_retry_delay_seconds": "float",
       "name": "str",
+      "prompt_cache": "bool",
+      "protocol": "str",
       "retry_base_seconds": "float",
+      "retry_partial": "bool",
       "temperature": "float",
       "timeout_seconds": "float"
     },

@@ -172,6 +172,12 @@ The HTTP transport is loopback-only and has no authentication.
 - **Provenance before convenience.** Redaction happens before hashing; task text
   can be omitted with `--private`.
 - **Boring core.** Python 3.12, Typer, Rich, Pydantic, Textual; Node only for the corpus validator.
+- **One core, other gateways.** `provider.endpoint_profile: generic` points the
+  same adapters at any gateway serving OpenAI chat, Anthropic Messages, or
+  Gemini (for example the PLE model gateway, via
+  `panda_core.profiles.ple_provider_settings()`). It is accepted only from user
+  config or code, never from a workspace file (TRUST-001). The default stays
+  OpenCode Go.
 
 More detail: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md),
 [`docs/DESIGN.md`](docs/DESIGN.md), [`docs/FORMATS.md`](docs/FORMATS.md), and
