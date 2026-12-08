@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from panda_core.context import ContextAssembler
 from panda_core.errors import PandaError, ProviderError
 from panda_core.limits import DEFAULT_MAX_STEPS
 from panda_core.provider import (
@@ -210,6 +211,13 @@ class Agent:
         self._approver = approver
         self._on_event = on_event
         self.context_window = context_window or workspace.config.provider.context_window
+        self.context = ContextAssembler(
+            workspace,
+            self.tools.ctx.policy,
+            settings=workspace.config.context,
+            context_window=self.context_window,
+            log=self._log,
+        )
         self.messages: list[dict[str, Any]] = [
             {
                 "role": "system",
@@ -293,53 +301,13 @@ class Agent:
             return self.usage_total.cost_usd >= self.max_cost_usd
         return False
     # ---- context ----
-    def _context_budget_chars(self) -> int:
-        # Conservative chars-per-token (4) with 10% headroom for tool payloads.
-        return max(4_000, int(self.context_window * 4 * 0.9))
-
     def estimate_context_tokens(self) -> int:
         return max(0, _messages_chars(self.messages) // 4)
 
     def _trim(self) -> None:
-        budget = self._context_budget_chars()
-        # The first user message is the goal and the last one is the current
-        # request: pin both so trimming can never drop them.
-        goal = next(
-            (message for message in self.messages if message.get("role") == "user"),
-            None,
-        )
-        latest = next(
-            (message for message in reversed(self.messages) if message.get("role") == "user"),
-            None,
-        )
-        dropped = 0
-        while len(self.messages) > 2 and _messages_chars(self.messages) > budget:
-            index = 1
-            while index < len(self.messages) and (
-                self.messages[index] is goal or self.messages[index] is latest
-            ):
-                index += 1
-            if index >= len(self.messages):
-                break
-            head = self.messages.pop(index)
-            dropped += 1
-            if head.get("role") == "assistant" and head.get("tool_calls"):
-                # Keep tool results paired with their assistant message.
-                while index < len(self.messages) and self.messages[index].get("role") == "tool":
-                    self.messages.pop(index)
-                    dropped += 1
-            while index < len(self.messages) and self.messages[index].get("role") == "tool":
-                self.messages.pop(index)
-                dropped += 1
-        if dropped:
-            self._log(
-                "context.trim",
-                {
-                    "dropped_messages": dropped,
-                    "budget_chars": budget,
-                    "chars": _messages_chars(self.messages),
-                },
-            )
+        # Kept as a thin wrapper: `assemble` is the only place that mutates the
+        # conversation, so trim, masking and offload cannot drift apart.
+        self.context.trim(self.messages)
         self.last_context_tokens = self.estimate_context_tokens()
 
     # ---- turn ----
@@ -378,7 +346,7 @@ class Agent:
                     status = "unverified"
                     break
                 steps += 1
-                self._trim()
+                self.context.assemble(self.messages, step=steps)
                 step_parts: list[str] = []
                 calls: list[Any] = []
                 usage_box: list[Usage] = [Usage()]
@@ -492,11 +460,14 @@ class Agent:
                         blocked=getattr(result, "blocked", False),
                         content=result.content,
                     )
+                    content = self.context.prepare_tool_result(
+                        result.content, tool_call_id=call.id, tool_name=call.name
+                    )
                     self.messages.append(
                         {
                             "role": "tool",
                             "tool_call_id": call.id,
-                            "content": result.content,
+                            "content": content,
                         }
                     )
                 if self._ledger_failed:

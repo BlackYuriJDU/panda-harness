@@ -12,6 +12,12 @@ All notable changes to this project are documented here. The format follows
   prompt cache, deterministic case metrics) with a versioned baseline in
   `bench/baseline.json`. A regression exits `1`; `--update-baseline` rewrites
   the file. No network, no API key, no corpus.
+- Canonical context assembly (`panda_core.context`): trim, offload and masking
+  live in one place and every step records `context.before`/`context.after` in
+  the ledger. Offload (B3) writes large tool results to `.panda/tool-results/`
+  after redaction and a policy check; masking (B2) is opt-in, keeps the last
+  results and only moves at block boundaries so the provider cache prefix stays
+  stable. Both default to off.
 
 ## [0.2.0a4] — 2026-10-30
 
