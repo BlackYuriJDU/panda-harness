@@ -48,6 +48,7 @@ pub struct VerifyReport {
     pub ok: bool,
     pub events: usize,
     pub errors: Vec<String>,
+    pub event_types: Vec<String>,
 }
 
 pub struct SessionLog {
@@ -130,6 +131,7 @@ pub fn verify_session(path: &Path, anchor: Option<&Path>) -> VerifyReport {
     let mut errors = Vec::new();
     let mut events = 0usize;
     let mut prev: Option<String> = None;
+    let mut event_types = Vec::new();
     let file = match fs::File::open(path) {
         Ok(handle) => handle,
         Err(error) => {
@@ -137,6 +139,7 @@ pub fn verify_session(path: &Path, anchor: Option<&Path>) -> VerifyReport {
                 ok: false,
                 events: 0,
                 errors: vec![format!("cannot open session: {error}")],
+                event_types,
             }
         }
     };
@@ -159,6 +162,7 @@ pub fn verify_session(path: &Path, anchor: Option<&Path>) -> VerifyReport {
             }
         };
         events += 1;
+        event_types.push(event.event_type.clone());
         if event.schema != SESSION_SCHEMA {
             errors.push(format!("seq {}: unexpected schema", event.seq));
         }
@@ -193,6 +197,7 @@ pub fn verify_session(path: &Path, anchor: Option<&Path>) -> VerifyReport {
         ok: errors.is_empty(),
         events,
         errors,
+        event_types,
     }
 }
 
@@ -226,6 +231,10 @@ mod tests {
         let report = log.verify();
         assert!(report.ok, "{:?}", report.errors);
         assert_eq!(report.events, 3);
+        assert_eq!(
+            report.event_types,
+            vec!["session.start", "turn.start", "turn.end"]
+        );
     }
 
     #[test]

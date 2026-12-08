@@ -34,11 +34,29 @@ struct Cli {
     /// Verify an existing session JSONL and exit.
     #[arg(long)]
     verify: Option<PathBuf>,
+    /// R3 shadow mode: verify a Python session and print the normalized diff.
+    #[arg(long)]
+    shadow_session: Option<PathBuf>,
 }
 
 fn main() {
     let started = Instant::now();
     let cli = Cli::parse();
+    if let Some(path) = cli.shadow_session.clone() {
+        let anchor = path.with_extension("anchor.json");
+        let report = session::verify_session(&path, Some(&anchor));
+        let payload = json!({
+            "ok": report.ok,
+            "events": report.events,
+            "event_types": report.event_types,
+            "errors": report.errors,
+        });
+        println!(
+            "{}",
+            serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into())
+        );
+        std::process::exit(if report.ok { 0 } else { 4 });
+    }
     if let Some(path) = cli.verify.clone() {
         let report = session::verify_session(&path, None);
         let payload = json!({
