@@ -13,6 +13,7 @@ import base64
 import difflib
 import hashlib
 import json
+import os
 import re
 import sys
 import threading

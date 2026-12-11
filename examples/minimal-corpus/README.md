@@ -27,7 +27,10 @@ panda validate --root examples/minimal-corpus
 `panda doctor` will warn that no API key is set; that is expected. Add a key with
 `panda auth set --root examples/minimal-corpus` before `panda run`.
 
-The validator here is the same one `panda init --scaffold` writes: it checks that
-`corpus/studies/INDEX.md` exists, that JSONL/JSON files parse, and that claims
-are optional. Replace its checks with your corpus rules — Panda treats the report
-as authoritative and never reimplements the checks.
+The validator here is the same one `panda init --scaffold` writes. It reports the
+nine checks Panda requires (schema, study, track, evidence, numbers, claims,
+findings, license, secrets): it checks that `corpus/studies/INDEX.md` has the
+registry table, that the evidence JSONL and `numbers.json` parse, and scans the
+corpus for obvious credentials; the other checks pass with a "starter check"
+warning. Replace them with your corpus rules: Panda treats the report as
+authoritative and never reimplements the checks.

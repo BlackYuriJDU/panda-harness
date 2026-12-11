@@ -35,39 +35,45 @@ from panda_core.workspace import CONFIG_DIR, CONFIG_FILE, POLICY_FILE, Workspace
 SCAFFOLD_VALIDATOR = """// Minimal validator scaffolded by `panda init --scaffold`.
 //
 // Contract: print one JSON report to stdout and exit 0 only when every check
-// passes. Replace the checks with the rules of your corpus; Panda treats this
-// report as authoritative and never reimplements them.
-import { existsSync, readFileSync } from "node:fs";
+// passes. Panda requires the nine unconditional checks (schema, study, track,
+// evidence, numbers, claims, findings, license, secrets) to be present and run;
+// a missing or skipped one is a contract failure. Replace these starter checks
+// with the rules of your corpus; Panda treats this report as authoritative and
+// never reimplements them.
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 const root = process.cwd();
 const checks = [];
-const add = (name, ok, reason = "") =>
-  checks.push({ name, ok, skipped: false, reason, errors: ok ? [] : [reason], warnings: [] });
+const add = (name, ok, reason = "", warnings = []) =>
+  checks.push({
+    name, ok, skipped: false, reason: ok ? "" : reason, errors: ok ? [] : [reason], warnings,
+  });
+const starter = (name, note) => add(name, true, "", [`starter check: ${note}`]);
 
 const indexPath = join(root, "corpus", "studies", "INDEX.md");
-add("study", existsSync(indexPath), "corpus/studies/INDEX.md is missing");
+const index = existsSync(indexPath) ? readFileSync(indexPath, "utf8") : null;
+add("schema", index !== null && index.includes("| ID |"),
+    "corpus/studies/INDEX.md has no registry table");
+add("study", index !== null, "corpus/studies/INDEX.md is missing");
+starter("track", "no track rules yet");
 
-const readJsonl = (relative) => {
-  const path = join(root, relative);
-  if (!existsSync(path)) {
-    add(relative, true);
-    checks.at(-1).skipped = true;
-    checks.at(-1).reason = "not created yet";
-    return;
-  }
-  const lines = readFileSync(path, "utf8").split("\\n").filter((line) => line.trim());
+const evidencePath = join(root, "corpus", "evidence", "evidence.jsonl");
+if (existsSync(evidencePath)) {
+  const lines = readFileSync(evidencePath, "utf8").split("\\n").filter((line) => line.trim());
   const bad = [];
-  lines.forEach((line, index) => {
+  lines.forEach((line, number) => {
     try {
       JSON.parse(line);
     } catch {
-      bad.push(index + 1);
+      bad.push(number + 1);
     }
   });
-  add(relative, bad.length === 0, bad.length ? `invalid JSON on lines ${bad.join(", ")}` : "");
-};
-readJsonl("corpus/evidence/evidence.jsonl");
+  add("evidence", bad.length === 0,
+      bad.length ? `invalid JSON on lines ${bad.join(", ")}` : "");
+} else {
+  starter("evidence", "no evidence yet");
+}
 
 const numbersPath = join(root, "corpus", "numbers.json");
 if (existsSync(numbersPath)) {
@@ -79,14 +85,39 @@ if (existsSync(numbersPath)) {
     add("numbers", false, "numbers.json is not valid JSON");
   }
 } else {
-  add("numbers", true);
-  checks.at(-1).skipped = true;
-  checks.at(-1).reason = "not created yet";
+  starter("numbers", "no numbers yet");
 }
 
-add("claims", true);
-checks.at(-1).skipped = true;
-checks.at(-1).reason = "no claims yet";
+starter("claims", "no claim rules yet");
+starter("findings", "no finding rules yet");
+starter("license", "no license rules yet");
+
+// A cheap scan for obvious credentials in corpus text files.
+const secretPatterns = [
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+  /\\bAKIA[0-9A-Z]{16}\\b/,
+  /\\bsk-[A-Za-z0-9_-]{20,}/,
+  /\\bgh[pousr]_[A-Za-z0-9]{30,}/,
+];
+const leaks = [];
+const scan = (directory) => {
+  for (const name of readdirSync(directory)) {
+    const path = join(directory, name);
+    const info = statSync(path);
+    if (info.isDirectory()) {
+      scan(path);
+    } else if (info.size <= 1_000_000) {
+      const text = readFileSync(path, "utf8");
+      if (secretPatterns.some((pattern) => pattern.test(text))) {
+        leaks.push(path.slice(root.length + 1).split("\\\\").join("/"));
+      }
+    }
+  }
+};
+if (existsSync(join(root, "corpus"))) {
+  scan(join(root, "corpus"));
+}
+add("secrets", leaks.length === 0, `possible credentials in: ${leaks.join(", ")}`);
 
 const ok = checks.every((check) => check.ok);
 const report = {
