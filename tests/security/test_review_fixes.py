@@ -1,0 +1,74 @@
+"""Fixes for the review of the policy and file hardening (part 1 of the #1 split)."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+
+import pytest
+
+from panda_core.errors import ConfigError
+from panda_core.policy import Policy, PolicyEngine, _rule, load_policy
+from panda_core.redact import REDACTED, redact_text
+from panda_core.registry import load_registry
+from panda_core.shell_policy import classify_shell
+from panda_core.validator import validator_sha256
+
+
+def test_unterminated_private_keys_are_redacted_in_linear_time() -> None:
+    marker = "-----BEGIN PRIVATE KEY-----\n"
+    text = "intro\n" + marker * 40_000  # about 1.1 MB, never closed
+    started = time.monotonic()
+    out = redact_text(text)
+    assert time.monotonic() - started < 2.0
+    assert out == "intro\n" + REDACTED
+    assert "PRIVATE KEY" not in out
+
+
+def test_a_closed_private_key_keeps_the_text_around_it() -> None:
+    key = "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----"
+    assert redact_text(f"before {key} after") == f"before {REDACTED} after"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+def test_a_symlinked_study_index_is_refused(workspace) -> None:
+    index = workspace.root / "corpus" / "studies" / "INDEX.md"
+    outside = workspace.root.parent / "outside-index.md"
+    outside.write_text(index.read_text(encoding="utf-8"), encoding="utf-8")
+    index.unlink()
+    index.symlink_to(outside)
+    with pytest.raises(ConfigError):
+        load_registry(workspace.root)
+
+
+def test_an_oversized_policy_is_refused_explicitly(workspace) -> None:
+    path = workspace.policy_path
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw["padding"] = "x" * 1_100_000
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(ConfigError, match="larger than"):
+        load_policy(path)
+
+
+def test_a_repeated_workspace_rule_still_wins_when_it_comes_last() -> None:
+    ask = _rule("notes-ask", ["write"], ["notes/*"], "ask", "medium")
+    deny = _rule("notes-deny", ["write"], ["notes/*"], "deny", "high")
+    engine = PolicyEngine(Policy(rules=(ask, deny, ask), default="ask"))
+    decision = engine.decide("write", "notes/a.md")
+    assert decision.effect == "ask"
+    assert decision.rule_id == "notes-ask"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a FIFO")
+def test_a_fifo_validator_is_not_opened(tmp_path: Path) -> None:
+    fifo = tmp_path / "validate.mjs"
+    os.mkfifo(fifo)
+    assert validator_sha256(tmp_path, fifo) is None
+
+
+def test_git_option_values_are_not_read_paths() -> None:
+    verdict = classify_shell(["git", "log", "--grep", ".npmrc"])
+    assert verdict is not None
+    assert ".npmrc" not in verdict.read_paths
