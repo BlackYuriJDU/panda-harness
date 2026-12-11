@@ -884,7 +884,7 @@ class ToolRegistry:
             if b"\x00" in raw[:2048]:
                 continue
             text = raw.decode("utf-8", "replace")
-            relative = relative_path
+            relative = candidate.relative_to(root).as_posix()
             for number, line in enumerate(text.splitlines(), start=1):
                 if regex.search(line):
                     matches.append(f"{relative}:{number}: {line[:300]}")
