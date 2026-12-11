@@ -15,13 +15,15 @@ import hashlib
 import json
 import os
 import re
+import sys
+import threading
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from panda_core.atomic import atomic_write_text
+from panda_core.atomic import atomic_write_bytes, atomic_write_text
 from panda_core.context_map import suggest
 from panda_core.errors import ConfigError, PandaError
 from panda_core.mcp_client import StdioMCPClient
@@ -31,9 +33,11 @@ from panda_core.provider import status_snapshot
 from panda_core.registry import find_study, load_registry, load_study_card, parse_frontmatter
 from panda_core.safe_read import ensure_plain_path
 from panda_core.session import SessionLog
+from panda_core.treehash import file_sha256
 from panda_core.validator import Validator, validator_sha256
 from panda_core.workspace import Workspace
 
+GREP_TIMEOUT_SECONDS = 10.0
 IGNORED_DIRS = {
     ".git",
     ".hg",
@@ -205,6 +209,21 @@ def _scrubbed_env() -> dict[str, str]:
             continue
         env[name] = value
     return env
+
+
+def _line_ending(text: str) -> str:
+    """The single line ending of `text`; mixed endings are refused (EDIT-001)."""
+
+    crlf = text.count("\r\n")
+    lone_lf = text.count("\n") - crlf
+    lone_cr = text.count("\r") - crlf
+    kinds = [kind for kind, n in (("\r\n", crlf), ("\n", lone_lf), ("\r", lone_cr)) if n]
+    if len(kinds) > 1:
+        raise ToolInputError(
+            "file has mixed line endings; edit_file will not guess which to keep "
+            "(use write_file with the full content)"
+        )
+    return kinds[0] if kinds else "\n"
 
 
 def _read_exact(path: Path) -> str:
@@ -879,17 +898,15 @@ class ToolRegistry:
             raise ToolInputError("pattern must not be empty")
         flags = 0 if case_sensitive else re.IGNORECASE
         try:
-            regex = re.compile(re.escape(pattern) if fixed else pattern, flags)
+            re.compile(re.escape(pattern) if fixed else pattern, flags)
         except re.error as exc:
             raise ToolInputError(f"invalid regular expression: {exc}") from exc
         _, blocked = await _authorize(self.ctx, tool="grep", action="read", resource=".")
         if blocked:
             return blocked
-        matches: list[str] = []
-        files_scanned = 0
         files_skipped = 0
-        truncated = False
         root = self.ctx.workspace.root.resolve()
+        candidates: list[str] = []
         for candidate in _iter_files(self.ctx.workspace.root, glob, 5_000):
             if not candidate.is_file() or candidate.stat().st_size > MAX_READ_BYTES:
                 continue
@@ -899,34 +916,46 @@ class ToolRegistry:
             if not _readable_by_policy(self.ctx, root, candidate):
                 files_skipped += 1
                 continue
-            files_scanned += 1
-            try:
-                raw = candidate.read_bytes()
-            except OSError:
-                continue
-            if b"\x00" in raw[:2048]:
-                continue
-            text = raw.decode("utf-8", "replace")
-            relative = candidate.relative_to(root).as_posix()
-            for number, line in enumerate(text.splitlines(), start=1):
-                if regex.search(line):
-                    matches.append(f"{relative}:{number}: {line[:300]}")
-                    if len(matches) >= limit:
-                        truncated = True
-                        break
-            if truncated:
-                break
+            candidates.append(candidate.relative_to(root).as_posix())
+        request = {
+            "pattern": pattern,
+            "flags": flags,
+            "fixed": fixed,
+            "limit": limit,
+            "max_bytes": MAX_READ_BYTES,
+            "files": candidates,
+        }
+        worker = Path(__file__).with_name("grep_worker.py")
+        result = await asyncio.to_thread(
+            run_command,
+            [sys.executable, "-I", str(worker)],
+            cwd=root,
+            timeout=GREP_TIMEOUT_SECONDS,
+            env=_scrubbed_env(),
+            input_text=json.dumps(request),
+        )
+        if result.timed_out:
+            return _fail(
+                "grep",
+                f"the pattern took longer than {GREP_TIMEOUT_SECONDS:g}s and was stopped; "
+                "use fixed_strings or a simpler pattern",
+            )
+        try:
+            found = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            detail = result.stderr.strip()[-300:] or "no output"
+            return _fail("grep", f"the search worker failed: {detail}")
         return _ok(
             "grep",
             {
                 "pattern": pattern,
                 "glob": glob,
-                "files_scanned": files_scanned,
+                "files_scanned": found["scanned"],
                 "files_skipped": files_skipped,
                 "omitted_by_policy": files_skipped,
-                "count": len(matches),
-                "matches": matches,
-                "truncated": truncated,
+                "count": len(found["matches"]),
+                "matches": found["matches"],
+                "truncated": found["truncated"],
             },
         )
 
@@ -1070,11 +1099,15 @@ class ToolRegistry:
             return _blocked("write_file", decision, "policy denies this action")
         readable = self.ctx.policy.decide("read", relative).effect == "allow"
         before = ""
+        hash_before: str | None = None
         if path.is_file() and readable:
             try:
-                before = path.read_text(encoding="utf-8", errors="replace")
+                raw_before = path.read_bytes()
             except OSError as exc:
                 raise ToolInputError(f"cannot read existing file: {exc}") from exc
+            before = raw_before.decode("utf-8", errors="replace")
+            # Hash only what the read policy lets the agent see.
+            hash_before = hashlib.sha256(raw_before).hexdigest()
         if path.is_file() and not readable:
             preview = (
                 f"{relative}: existing content withheld by read policy\n"
@@ -1111,6 +1144,8 @@ class ToolRegistry:
             "bytes": len(content.encode("utf-8")),
             "changed": changed,
             "created": readable and not before and changed,
+            "sha256_before": hash_before,
+            "sha256_after": file_sha256(path) if path.is_file() else None,
         }
         validation = await self._auto_validate()
         if validation is not None:
@@ -1138,7 +1173,17 @@ class ToolRegistry:
             )
         if path.stat().st_size > MAX_WRITE_BYTES:
             raise ToolInputError(f"file exceeds {MAX_WRITE_BYTES} bytes")
-        before = path.read_text(encoding="utf-8", errors="replace")
+        raw = path.read_bytes()
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ToolInputError(
+                "file is not valid UTF-8; edit_file refuses to rewrite it because "
+                "bytes would be lost (use write_file with the full content)"
+            ) from None
+        ending = _line_ending(text)
+        before = text.replace(ending, "\n") if ending != "\n" else text
+        old, new = old.replace("\r\n", "\n"), new.replace("\r\n", "\n")
         count = before.count(old)
         if count == 0:
             raise ToolInputError("old_string was not found; read the file before editing")
@@ -1158,12 +1203,13 @@ class ToolRegistry:
         )
         if blocked:
             return blocked
-        atomic_write_text(path, after, mode=0o644)
+        data = (after.replace("\n", ending) if ending != "\n" else after).encode("utf-8")
+        atomic_write_bytes(path, data, mode=0o644)
         try:
-            written = _read_exact(path)
+            written = _read_exact(path)  # no newline translation, so CRLF is compared as is
         except OSError as exc:
             return _fail("edit_file", f"post-write verification failed: {exc}")
-        if written != after:
+        if written != data.decode("utf-8"):
             return _fail(
                 "edit_file",
                 "post-write verification failed: content differs after edit",
@@ -1171,7 +1217,9 @@ class ToolRegistry:
         payload: dict[str, Any] = {
             "path": relative,
             "replacements": count if replace_all else 1,
-            "bytes": len(after.encode("utf-8")),
+            "bytes": len(data),
+            "sha256_before": hashlib.sha256(raw).hexdigest(),
+            "sha256_after": hashlib.sha256(data).hexdigest(),
         }
         validation = await self._auto_validate()
         if validation is not None:
@@ -1203,14 +1251,20 @@ class ToolRegistry:
         )
         if blocked:
             return blocked
-        result = await asyncio.to_thread(
-            run_command, argv, cwd=cwd, timeout=timeout, env=_scrubbed_env()
-        )
+        cancel = threading.Event()
+        try:
+            result = await asyncio.to_thread(
+                run_command, argv, cwd=cwd, timeout=timeout, env=_scrubbed_env(), cancel=cancel
+            )
+        except asyncio.CancelledError:
+            cancel.set()  # the thread kills the process group; do not wait for it
+            raise
         payload = {
             "argv": argv,
             "cwd": cwd_relative,
             "returncode": result.returncode,
             "timed_out": result.timed_out,
+            "output_truncated": result.output_truncated,
             "duration_ms": result.duration_ms,
             "stdout": _cap(result.stdout, self.ctx.output_limit // 2),
             "stderr": _cap(result.stderr, self.ctx.output_limit // 2),

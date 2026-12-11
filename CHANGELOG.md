@@ -107,6 +107,14 @@ gateway (the PLE competition). Every change is opt-in; defaults are unchanged.
   the budget cannot hold them.
 - `/clear`, Ctrl+L, `/model`, `/study use` and `!cmd` are refused while a turn
   is running, and the agent raises a usage error for the same changes.
+- Child processes run in their own process group; a timeout or a cancel kills
+  the whole group, and captured output is bounded.
+- `edit_file` works on bytes: it keeps CRLF endings, a BOM and non-ASCII text,
+  and refuses non-UTF-8 or mixed-ending files untouched. `write_file` and
+  `edit_file` report `sha256_before`/`sha256_after` (only for files the read
+  policy allows), and `turn.end` carries a tree hash of `corpus/`.
+- `grep` runs the model's regex in an isolated child process that is killed
+  after 10 seconds, so a pathological pattern cannot freeze the cockpit.
 
 ### Added
 
