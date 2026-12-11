@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import os
 import time
 from types import SimpleNamespace
 
@@ -979,8 +981,151 @@ def test_a_line_cut_short_by_a_crash_is_set_aside(tmp_path, monkeypatch) -> None
     assert reopened.verify().ok
     marker = list(reopened.events())[-1]
     assert marker.type == "session.recovered" and marker.data["torn_bytes"] == 12
-    torn = reopened.set_aside_path.parent / f"{session.session_id}.torn"
-    assert torn.read_bytes() == b'{"seq":3,"ty\n'
+    assert marker.data["torn_file"] == f"set-aside/{session.session_id}.torn"
+    assert log.last_recovery_file == marker.data["torn_file"]
+    records = _torn_records(reopened)
+    assert len(records) == 1 and records[0]["after_seq"] == 2
+    assert base64.b64decode(records[0]["fragment_b64"]) == b'{"seq":3,"ty'
+
+
+def _torn_records(log):
+    import json
+
+    return [json.loads(line) for line in log.torn_path.read_text().splitlines()]
+
+
+def _torn_session(tmp_path):
+    from panda_core.session import SessionLog
+
+    session = SessionLog.create(tmp_path / "s", label="t")
+    session.append("note", {"i": 1})
+    with open(session.path, "ab") as handle:
+        handle.write(b'{"seq":3,"ty')
+    return session, SessionLog.open(session.path, strict=False)
+
+
+def test_a_complete_event_missing_only_its_newline_is_kept(tmp_path) -> None:
+    from panda_core.session import SessionLog
+
+    session = SessionLog.create(tmp_path / "s", label="t")
+    session.append("note", {"i": 1})
+    data = session.path.read_bytes()
+    session.path.write_bytes(data[:-1])  # the anchored last event lost its newline
+    log = SessionLog.open(session.path, strict=False)
+    assert log.recover() is True and log.last_recovery == "repaired"
+    assert session.path.read_bytes() == data
+    assert SessionLog.open(session.path).verify().ok
+    assert not log.torn_path.exists()
+
+
+def test_an_unanchored_event_missing_its_newline_is_adopted(tmp_path, monkeypatch) -> None:
+    from panda_core.session import SessionLog
+
+    session = SessionLog.create(tmp_path / "s", label="t")
+    monkeypatch.setattr(SessionLog, "_write_anchor", lambda *a, **k: None)
+    session.append("note", {"i": 1})
+    monkeypatch.undo()
+    session.path.write_bytes(session.path.read_bytes()[:-1])
+    log = SessionLog.open(session.path, strict=False)
+    assert log.recover() is True and log.last_recovery == "adopted"
+    assert SessionLog.open(session.path).verify().ok
+
+
+def test_a_torn_line_without_an_anchor_is_left_in_place(tmp_path) -> None:
+    from panda_core.errors import SessionIntegrityError
+
+    session, log = _torn_session(tmp_path)
+    log.anchor_path.unlink()
+    before = session.path.read_bytes()
+    with pytest.raises(SessionIntegrityError, match="anchor does not name"):
+        log.recover(set_aside=True)
+    assert session.path.read_bytes() == before
+    assert not log.torn_path.exists()
+
+
+def test_a_torn_line_after_the_end_is_refused_before_any_cut(tmp_path) -> None:
+    from panda_core.errors import SessionIntegrityError
+    from panda_core.session import SessionLog
+
+    session = SessionLog.create(tmp_path / "s", label="t")
+    session.close()
+    with open(session.path, "ab") as handle:
+        handle.write(b'{"seq":3,"ty')
+    before = session.path.read_bytes()
+    log = SessionLog.open(session.path, strict=False)
+    with pytest.raises(SessionIntegrityError, match="closed session"):
+        log.recover(set_aside=True)
+    assert session.path.read_bytes() == before
+
+
+def test_an_interrupted_torn_recovery_is_completed_on_retry(tmp_path, monkeypatch) -> None:
+    from panda_core.session import SessionLog
+
+    session, log = _torn_session(tmp_path)
+    real = SessionLog._append_locked
+
+    def crash(self, *args, **kwargs):
+        raise OSError("power cut")
+
+    monkeypatch.setattr(SessionLog, "_append_locked", crash)
+    with pytest.raises(OSError):
+        log.recover(set_aside=True)
+    monkeypatch.setattr(SessionLog, "_append_locked", real)
+    assert session.path.read_bytes().endswith(b"\n")  # cut, but not recorded
+    retry = SessionLog.open(session.path)
+    assert retry.recover(set_aside=True) is True
+    marker = list(SessionLog.open(session.path).events())[-1]
+    assert marker.data["torn_bytes"] == 12
+    assert len(_torn_records(retry)) == 1
+    assert retry.recover(set_aside=True) is False  # and recorded only once
+
+
+def test_a_torn_archive_write_is_completed_when_writes_are_short(tmp_path, monkeypatch) -> None:
+    import panda_core.session as session_module
+
+    session, log = _torn_session(tmp_path)
+    real_write = os.write
+    monkeypatch.setattr(session_module.os, "write", lambda fd, data: real_write(fd, data[:3]))
+    assert log.recover(set_aside=True) is True
+    monkeypatch.undo()
+    records = _torn_records(log)
+    assert base64.b64decode(records[0]["fragment_b64"]) == b'{"seq":3,"ty'
+
+
+def test_a_failed_torn_archive_write_leaves_the_log_unchanged(tmp_path, monkeypatch) -> None:
+    import panda_core.session as session_module
+    from panda_core.errors import SessionIntegrityError
+
+    session, log = _torn_session(tmp_path)
+    before = session.path.read_bytes()
+    monkeypatch.setattr(session_module.os, "write", lambda fd, data: 0)
+    with pytest.raises(SessionIntegrityError, match="short write"):
+        log.recover(set_aside=True)
+    monkeypatch.undo()
+    assert session.path.read_bytes() == before
+    assert log.torn_path.read_bytes() == b""
+
+
+def test_recover_reports_the_torn_archive_path(workspace) -> None:
+    import json
+
+    from typer.testing import CliRunner
+
+    from panda_cli.main import app
+    from panda_core.session import SessionLog
+
+    workspace.sessions_dir.mkdir(parents=True, exist_ok=True)
+    session = SessionLog.create(workspace.sessions_dir, label="t")
+    session.append("note", {"i": 1})
+    with open(session.path, "ab") as handle:
+        handle.write(b'{"seq":3,"ty')
+    command = [
+        "session", "recover", session.session_id, "--root", str(workspace.root),
+        "--set-aside", "--json",
+    ]
+    result = CliRunner().invoke(app, command)
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["set_aside"] == f"set-aside/{session.session_id}.torn"
 
 
 def test_a_cancelled_registry_write_commits_nothing(tmp_path) -> None:
@@ -1009,3 +1154,30 @@ def test_a_cancelled_registry_write_commits_nothing(tmp_path) -> None:
 
     asyncio.run(scenario())
     assert wrote == []
+
+
+def test_a_second_cancellation_still_waits_for_a_started_write(tmp_path) -> None:
+    import threading
+    import time
+
+    from panda_core.tools import _locked_in_thread
+
+    started, done = threading.Event(), threading.Event()
+
+    def work(stop: threading.Event) -> None:
+        started.set()
+        time.sleep(0.3)  # the write is under way and cannot be stopped
+        done.set()
+
+    async def scenario() -> None:
+        task = asyncio.create_task(_locked_in_thread(work))
+        while not started.is_set():
+            await asyncio.sleep(0.01)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert done.is_set()
+
+    asyncio.run(scenario())

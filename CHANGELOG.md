@@ -192,7 +192,9 @@ gateway (the PLE competition). Every change is opt-in; defaults are unchanged.
   and an unknown child keeps the whole command from auto-approval.
 - `panda session recover --set-aside` keeps the anchored history when the
   unanchored event may not be adopted; a recovered `session.end` stays closed;
-  `session verify` reports a damaged tail instead of stopping.
+  `session verify` reports a damaged tail instead of stopping. A line a crash
+  cut short is kept in `set-aside/<id>.torn` and recorded, and a whole event
+  that only lost its newline gets it back.
 - The corpus hash survives files that vanish mid-walk and documents its limits.
 
 ### Added

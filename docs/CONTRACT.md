@@ -754,6 +754,16 @@ neither archives the event twice nor leaves the cut unrecorded. When the adopted
 `session.end`, the session stays closed: `verify` accepts exactly that one marker
 after it, and nothing else may be appended.
 
+A last line that a crash left without its newline is handled before anything else.
+If it is a whole event chained to the one before, only the newline is restored and
+recovery goes on as above. Any other fragment was never an event: `--set-aside`
+keeps it in `set-aside/<id>.torn` (one JSON record with `after_seq`, `after_hash`,
+`bytes` and `fragment_b64`), cuts it from the log and records `session.recovered`
+with `torn_bytes`, `torn_file` and `anchor_seq`. It does so only when the anchor names
+the event just before the fragment and the session was not closed; otherwise it
+refuses before changing the log. A rerun after an interruption neither archives the
+fragment twice nor leaves the cut unrecorded.
+
 **Limit of the guarantee.** The chain and the anchor detect edits that are not
 coordinated. Someone who can write both the log and the anchor can rebuild the whole
 chain and `verify` will pass. Closing that needs a signature or MAC whose key lives

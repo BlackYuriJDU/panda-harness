@@ -9,6 +9,7 @@ error.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import hashlib
 import json
@@ -177,6 +178,8 @@ class SessionLog:
         self._tail_ts: str | None = None
         # What the last `recover()` did: "adopted", "set_aside" or None.
         self.last_recovery: str | None = None
+        # The archive a set-aside wrote to, relative to the sessions folder.
+        self.last_recovery_file: str | None = None
         self._tail_closed = False
         try:
             self._tail: tuple[int, str] | None = self._read_tail()
@@ -486,12 +489,13 @@ class SessionLog:
         """
 
         self.last_recovery = None
+        self.last_recovery_file = None
         with file_lock(self.lock_path):
-            torn = self._cut_torn_tail(set_aside)
+            torn = self._repair_torn_tail(set_aside)
             self._refresh_tail(force=True)
             anchor = self._load_anchor()
             if anchor is None or self._tail is None:
-                return False
+                return torn < 0
             anchor_seq, anchor_hash = int(anchor.get("seq", -1)), str(anchor.get("hash"))
             if (anchor_seq, anchor_hash) == self._tail:
                 if self.verify().ok:
@@ -510,16 +514,21 @@ class SessionLog:
                             "an interrupted set-aside was completed",
                         )
                         return True
-                    if torn:
-                        self.last_recovery = "set_aside"
-                        self._append_locked(
-                            "session.recovered",
-                            {
-                                "torn_bytes": torn,
-                                "torn_file": f"{SET_ASIDE_DIR}/{self.session_id}.torn",
-                                "anchor_seq": anchor_seq,
-                            },
-                        )
+                    if torn > 0:
+                        self._mark_torn(torn, anchor_seq)
+                        return True
+                    cut = self._last_torn()
+                    if (
+                        torn == 0
+                        and cut is not None
+                        and cut.get("after_seq") == self._tail[0]
+                        and cut.get("after_hash") == self._tail[1]
+                    ):
+                        # A torn line was cut, but the cut was never recorded.
+                        self._mark_torn(int(cut.get("bytes", 0)), anchor_seq)
+                        return True
+                    if torn < 0:
+                        self.last_recovery = "repaired"
                         return True
                     return False
                 raise SessionIntegrityError(
@@ -581,21 +590,7 @@ class SessionLog:
     def _last_set_aside(self) -> dict[str, Any] | None:
         """The last complete event in this session's set-aside archive, if any."""
 
-        path = self.set_aside_path
-        if not path.is_file():
-            return None
-        size = path.stat().st_size
-        with open(path, "rb") as handle:
-            handle.seek(max(0, size - MAX_TAIL_BYTES))
-            chunk = handle.read()
-        # A line without its newline is a write a crash cut short: not an event.
-        complete = chunk[: chunk.rfind(b"\n") + 1]
-        lines = [line for line in complete.splitlines() if line.strip()]
-        try:
-            record = json.loads(lines[-1].decode("utf-8")) if lines else None
-        except (UnicodeDecodeError, ValueError):
-            return None
-        return record if isinstance(record, dict) else None
+        return _last_record(self.set_aside_path)
 
     def _set_aside(self, event: Any, anchor_seq: int, problem: str) -> None:
         """Move the unanchored last line out of the log (lock held by the caller).
@@ -628,11 +623,23 @@ class SessionLog:
         self._refresh_tail(force=True)
         self._mark_set_aside(event.seq, event.hash, event.type, anchor_seq, problem)
 
-    def _cut_torn_tail(self, set_aside: bool) -> int:
-        """Move a last line a crash left without its newline out of the log.
+    @property
+    def torn_path(self) -> Path:
+        return self.path.parent / SET_ASIDE_DIR / f"{self.session_id}.torn"
 
-        Every write ends its line with a newline, so such a fragment was never an
-        event. It is kept in `set-aside/<id>.torn` and cut, only with `set_aside`.
+    def _last_torn(self) -> dict[str, Any] | None:
+        """The last complete record in this session's torn-line archive, if any."""
+
+        return _last_record(self.torn_path)
+
+    def _repair_torn_tail(self, set_aside: bool) -> int:
+        """Deal with a last line that a crash left without its newline.
+
+        A complete event that only lost its newline gets it back (-1). Anything else
+        was never an event: with `set_aside`, and only when the anchored history ends
+        just before it, it is kept in `set-aside/<id>.torn` with what it followed and
+        then cut from the log (its length is returned). Every check runs before the
+        log is changed, so a refused recovery leaves the fragment in place.
         """
 
         if not self.path.is_file():
@@ -648,29 +655,72 @@ class SessionLog:
             keep = _complete_length(fd)
             handle.seek(keep)
             fragment = handle.read()
+            previous = _last_line(fd, keep)
+        before = _parse_event(previous) if previous else None
+        if previous and before is None:
+            raise SessionIntegrityError(
+                f"cannot recover {self.path}: the event before the cut-short line is unreadable",
+                hint="run `panda session verify`; restore a backup",
+            )
+        whole = _parse_event(fragment)
+        if whole is not None and whole.get("prev") == (before or {}).get("hash") and (
+            int(whole.get("seq", 0)) == int((before or {}).get("seq", 0)) + 1
+        ):
+            # Only the newline is missing: the event itself is whole and chained.
+            with open(self.path, "ab") as handle:
+                handle.write(b"\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            return -1
         if not set_aside:
             raise SessionIntegrityError(
                 f"the last line of {self.path} was cut short by a crash",
                 hint="run `panda session recover --set-aside` to move it out of the log",
             )
-        folder = self._archive_folder()
-        torn = folder / f"{self.session_id}.torn"
-        flags = (
-            os.O_WRONLY | os.O_APPEND | os.O_CREAT
-            | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-        )
-        out = os.open(torn, flags, 0o600)
-        try:
-            os.write(out, fragment + b"\n")
-            os.fsync(out)
-        finally:
-            os.close(out)
-        _fsync_dir(folder)
+        anchor = self._load_anchor()
+        if anchor is None or before is None or (
+            int(anchor.get("seq", -1)),
+            str(anchor.get("hash")),
+        ) != (int(before["seq"]), str(before["hash"])):
+            raise SessionIntegrityError(
+                f"cannot recover {self.path}: the anchor does not name the event before "
+                "the cut-short line",
+                hint="only a line cut short right after the anchored history is recoverable",
+            )
+        data = before.get("data")
+        if before.get("type") == "session.end" or (
+            before.get("type") == "session.recovered"
+            and isinstance(data, dict)
+            and data.get("adopted_type") == "session.end"
+        ):
+            # A closed log takes no writes, so this line was not left by one.
+            raise SessionIntegrityError(
+                f"cannot recover {self.path}: a line follows the end of a closed session",
+                hint="restore a backup",
+            )
+        record = {
+            "after_seq": int(before["seq"]),
+            "after_hash": str(before["hash"]),
+            "bytes": len(fragment),
+            "fragment_b64": base64.b64encode(fragment).decode("ascii"),
+        }
+        archived = self._last_torn()
+        if archived != record:
+            # Written in full before the cut; a retry does not archive it twice.
+            self._archive_line(self.torn_path, canonical_json(record).encode("utf-8") + b"\n")
         with open(self.path, "r+b") as handle:
             handle.truncate(keep)
             handle.flush()
             os.fsync(handle.fileno())
         return len(fragment)
+
+    def _mark_torn(self, torn: int, anchor_seq: int) -> None:
+        self.last_recovery = "set_aside"
+        self.last_recovery_file = f"{SET_ASIDE_DIR}/{self.torn_path.name}"
+        self._append_locked(
+            "session.recovered",
+            {"torn_bytes": torn, "torn_file": self.last_recovery_file, "anchor_seq": anchor_seq},
+        )
 
     def _archive_folder(self) -> Path:
         """The set-aside folder, created if needed and never a link."""
@@ -689,9 +739,14 @@ class SessionLog:
         return folder
 
     def _archive(self, line: bytes) -> None:
+        self._archive_line(self.set_aside_path, line)
+
+    def _archive_line(self, path: Path, line: bytes) -> None:
+        """Append one whole line to an archive and make it durable, or nothing."""
+
         folder = self._archive_folder()
         flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-        fd = os.open(self.set_aside_path, flags, 0o600)
+        fd = os.open(path, flags, 0o600)
         start = _complete_length(fd)
         if start != os.fstat(fd).st_size:
             # An earlier archive write was cut short: drop the fragment, keep the
@@ -704,7 +759,7 @@ class SessionLog:
                 count = os.write(fd, line[written:])
                 if count <= 0:
                     raise SessionIntegrityError(
-                        f"short write to {self.set_aside_path}",
+                        f"short write to {path}",
                         hint="check free disk space; the session log was not changed",
                     )
                 written += count
@@ -724,6 +779,7 @@ class SessionLog:
         self, seq: int, digest: str, event_type: str, anchor_seq: int, reason: str
     ) -> None:
         self.last_recovery = "set_aside"
+        self.last_recovery_file = f"{SET_ASIDE_DIR}/{self.set_aside_path.name}"
         self._append_locked(
             "session.recovered",
             {
@@ -981,6 +1037,59 @@ def _complete_length(fd: int) -> int:
         if start == 0:
             return 0
         window *= 4
+
+
+def _last_record(path: Path) -> dict[str, Any] | None:
+    """The last complete JSON record of an archive (a cut-short last line is not one)."""
+
+    if not path.is_file():
+        return None
+    size = path.stat().st_size
+    with open(path, "rb") as handle:
+        handle.seek(max(0, size - MAX_TAIL_BYTES))
+        chunk = handle.read()
+    complete = chunk[: chunk.rfind(b"\n") + 1]
+    lines = [line for line in complete.splitlines() if line.strip()]
+    try:
+        record = json.loads(lines[-1].decode("utf-8")) if lines else None
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def _last_line(fd: int, end: int) -> bytes:
+    """The last newline-terminated line in the first `end` bytes of a file."""
+
+    if end <= 0:
+        return b""
+    window = TAIL_WINDOW
+    while True:
+        start = max(0, end - window)
+        os.lseek(fd, start, os.SEEK_SET)
+        chunk = os.read(fd, end - start)
+        cut = chunk.rstrip(b"\r\n").rfind(b"\n")
+        if cut >= 0 or start == 0:
+            return chunk[cut + 1 :].rstrip(b"\r\n")
+        if window > MAX_TAIL_BYTES:
+            return b""
+        window *= 4
+
+
+def _parse_event(line: bytes) -> dict[str, Any] | None:
+    """A ledger record whose hash matches its body, or None."""
+
+    try:
+        record = json.loads(line.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(record, dict) or not HASH_RE.match(str(record.get("hash", ""))):
+        return None
+    try:
+        int(record.get("seq", ""))
+    except (TypeError, ValueError):
+        return None
+    body = {key: value for key, value in record.items() if key != "hash"}
+    return record if event_hash(body) == record["hash"] else None
 
 
 def _fsync_dir(path: Path) -> None:

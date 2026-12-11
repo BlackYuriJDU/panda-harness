@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import contextlib
 import difflib
 import hashlib
 import json
@@ -691,8 +690,15 @@ async def _locked_in_thread(work: Callable[[threading.Event], None]) -> None:
         await asyncio.shield(future)
     except asyncio.CancelledError:
         stop.set()
-        with contextlib.suppress(Exception):
-            await future
+        # A second cancellation must not end the wait while the worker still
+        # owns the transaction: keep waiting until it has settled.
+        while not future.done():
+            try:
+                await asyncio.shield(future)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
         raise
 
 

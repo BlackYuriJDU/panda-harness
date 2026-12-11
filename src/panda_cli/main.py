@@ -1288,14 +1288,16 @@ def session_recover(
     moved = log.last_recovery == "set_aside"
     payload = {"ok": True, "session_id": log.session_id, "recovered": recovered}
     if moved:
-        payload["set_aside"] = f"set-aside/{log.set_aside_path.name}"
+        payload["set_aside"] = log.last_recovery_file
     if json_output:
         render.print_json(payload)
     elif moved:
         typer.echo(
-            f"recovered {log.session_id}: the unanchored event was set aside in "
-            f"set-aside/{log.set_aside_path.name} and recorded"
+            f"recovered {log.session_id}: the unrecoverable line was set aside in "
+            f"{log.last_recovery_file} and recorded"
         )
+    elif log.last_recovery == "repaired":
+        typer.echo(f"recovered {log.session_id}: restored the line ending a crash removed")
     elif recovered:
         typer.echo(f"recovered {log.session_id}: one unanchored event adopted and recorded")
     else:
