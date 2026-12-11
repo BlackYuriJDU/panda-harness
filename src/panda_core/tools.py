@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import difflib
 import hashlib
 import json
@@ -674,6 +675,25 @@ def _parse_line_range(value: str) -> tuple[int, int]:
     if start < 1 or end < start:
         raise ToolInputError(f"invalid line range: {value!r}")
     return start, end
+
+
+async def _locked_in_thread(work: Callable[[threading.Event], None]) -> None:
+    """Run a locked registry transaction in a thread, honouring cancellation.
+
+    A cancelled `to_thread` keeps running, so the worker checks `stop` once it
+    holds the lock and writes nothing; one that had already started is waited
+    for, so the cancellation settles only after the file is consistent.
+    """
+
+    stop = threading.Event()
+    future = asyncio.ensure_future(asyncio.to_thread(work, stop))
+    try:
+        await asyncio.shield(future)
+    except asyncio.CancelledError:
+        stop.set()
+        with contextlib.suppress(Exception):
+            await future
+        raise
 
 
 def _check_registry_size(path: Path, size: int) -> None:
@@ -1968,8 +1988,10 @@ class ToolRegistry:
         # must see the same file, or two adds can pass both and overshoot.
         # The whole locked step runs in a thread: waiting on the lock must not
         # stall the event loop.
-        def add() -> None:
+        def add(stop: threading.Event) -> None:
             with file_lock(self._registry_lock("evidence")):
+                if stop.is_set():
+                    return  # the turn was cancelled while this waited for the lock
                 existing = _read_jsonl(path) if path.is_file() else []
                 if any(
                     _record_id(item, ("evidence_id", "id", "evidenceId")) == evidence_id
@@ -1978,7 +2000,7 @@ class ToolRegistry:
                     raise ToolInputError(f"evidence already exists: {evidence_id}")
                 _append_jsonl(path, record)
 
-        await asyncio.to_thread(add)
+        await _locked_in_thread(add)
         written = [
             item
             for item in _read_jsonl(path)
@@ -2114,11 +2136,12 @@ class ToolRegistry:
         )
         if blocked:
             return blocked
-        def add() -> None:
+        def add(stop: threading.Event) -> None:
             with file_lock(self._registry_lock("numbers")):
-                self._number_write(path, record, number_id)
+                if not stop.is_set():
+                    self._number_write(path, record, number_id)
 
-        await asyncio.to_thread(add)
+        await _locked_in_thread(add)
         return await self._number_added(path, relative, record, number_id)
 
     def _registry_lock(self, name: str) -> Path:

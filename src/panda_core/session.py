@@ -15,6 +15,7 @@ import json
 import os
 import re
 import secrets
+import stat
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -486,7 +487,8 @@ class SessionLog:
 
         self.last_recovery = None
         with file_lock(self.lock_path):
-            self._refresh_tail()
+            torn = self._cut_torn_tail(set_aside)
+            self._refresh_tail(force=True)
             anchor = self._load_anchor()
             if anchor is None or self._tail is None:
                 return False
@@ -506,6 +508,17 @@ class SessionLog:
                             str(pending.get("type")),
                             anchor_seq,
                             "an interrupted set-aside was completed",
+                        )
+                        return True
+                    if torn:
+                        self.last_recovery = "set_aside"
+                        self._append_locked(
+                            "session.recovered",
+                            {
+                                "torn_bytes": torn,
+                                "torn_file": f"{SET_ASIDE_DIR}/{self.session_id}.torn",
+                                "anchor_seq": anchor_seq,
+                            },
                         )
                         return True
                     return False
@@ -615,10 +628,68 @@ class SessionLog:
         self._refresh_tail(force=True)
         self._mark_set_aside(event.seq, event.hash, event.type, anchor_seq, problem)
 
-    def _archive(self, line: bytes) -> None:
+    def _cut_torn_tail(self, set_aside: bool) -> int:
+        """Move a last line a crash left without its newline out of the log.
+
+        Every write ends its line with a newline, so such a fragment was never an
+        event. It is kept in `set-aside/<id>.torn` and cut, only with `set_aside`.
+        """
+
+        if not self.path.is_file():
+            return 0
+        with open(self.path, "rb") as handle:
+            size = handle.seek(0, os.SEEK_END)
+            if size == 0:
+                return 0
+            handle.seek(size - 1)
+            if handle.read(1) == b"\n":
+                return 0
+            fd = handle.fileno()
+            keep = _complete_length(fd)
+            handle.seek(keep)
+            fragment = handle.read()
+        if not set_aside:
+            raise SessionIntegrityError(
+                f"the last line of {self.path} was cut short by a crash",
+                hint="run `panda session recover --set-aside` to move it out of the log",
+            )
+        folder = self._archive_folder()
+        torn = folder / f"{self.session_id}.torn"
+        flags = (
+            os.O_WRONLY | os.O_APPEND | os.O_CREAT
+            | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        )
+        out = os.open(torn, flags, 0o600)
+        try:
+            os.write(out, fragment + b"\n")
+            os.fsync(out)
+        finally:
+            os.close(out)
+        _fsync_dir(folder)
+        with open(self.path, "r+b") as handle:
+            handle.truncate(keep)
+            handle.flush()
+            os.fsync(handle.fileno())
+        return len(fragment)
+
+    def _archive_folder(self) -> Path:
+        """The set-aside folder, created if needed and never a link."""
+
         folder = self.set_aside_path.parent
-        created = not folder.exists()
-        ensure_dir(folder)
+        created = not os.path.lexists(folder)
+        if created:
+            folder.mkdir(mode=0o700)
+            _fsync_dir(folder.parent)
+        if stat.S_ISLNK(os.lstat(folder).st_mode) or not folder.is_dir():
+            # A linked folder would let recovery truncate a file somewhere else.
+            raise SessionIntegrityError(
+                f"refusing a linked set-aside folder: {folder}",
+                hint="replace the link with a real folder inside the sessions folder",
+            )
+        return folder
+
+    def _archive(self, line: bytes) -> None:
+        folder = self._archive_folder()
         flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
         fd = os.open(self.set_aside_path, flags, 0o600)
         start = _complete_length(fd)
@@ -648,8 +719,6 @@ class SessionLog:
             os.close(fd)
         # The archive's name must survive a power cut too, before the log is cut.
         _fsync_dir(folder)
-        if created:
-            _fsync_dir(folder.parent)
 
     def _mark_set_aside(
         self, seq: int, digest: str, event_type: str, anchor_seq: int, reason: str

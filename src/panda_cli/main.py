@@ -1276,8 +1276,12 @@ def session_recover(
     """
 
     workspace = _load_workspace(root)
+    # strict=False: a tail cut short by a crash is what recovery repairs.
     log = SessionLog.resolve(
-        workspace.sessions_dir, session_id, redact_enabled=workspace.config.logging.redact
+        workspace.sessions_dir,
+        session_id,
+        redact_enabled=workspace.config.logging.redact,
+        strict=False,
     )
     recovered = log.recover(set_aside=set_aside)
     # What recovery did is reported by recover itself, under the ledger lock.
@@ -1439,6 +1443,12 @@ def policy_trust(
         False, "--revoke", help="Withdraw trust in this workspace's policy."
     ),
     yes: bool = typer.Option(False, "--yes", help="Trust without the typed confirmation."),
+    sha256: str | None = typer.Option(
+        None,
+        "--sha256",
+        help="Trust only the revision with this policy_sha256 (from --show), so a file "
+        "changed after it was reviewed is refused.",
+    ),
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
 ) -> None:
     """Trust this workspace's policy file, so its allow rules apply.
@@ -1474,6 +1484,14 @@ def policy_trust(
     # Everything below, the grant included, is about this one parsed revision.
     policy = load_policy(workspace.policy_path)
     digest = str(policy.source_sha256)
+    if sha256 is not None and sha256.strip().lower() != digest:
+        from panda_core.trust import PolicyChangedError
+
+        raise PolicyChangedError(
+            f"{workspace.policy_path} is not the revision with sha256 {sha256.strip()}; "
+            "nothing was trusted",
+            hint="review it again with `panda policy trust --show`",
+        )
     rules = loosening_rules(policy)
     dropped = dropped_rules(policy)
     trusted = is_trusted_digest(workspace.root, digest)
@@ -1500,7 +1518,8 @@ def policy_trust(
         if not sys.stdin.isatty():
             raise ConfigError(
                 "trusting a policy needs a person at the terminal",
-                hint="rerun interactively, or pass --yes after reading `panda policy trust --show`",
+                hint="rerun interactively, or pass --yes --sha256 <policy_sha256> after "
+                "reading `panda policy trust --show --json`",
             )
         word = "trust " + workspace.root.name if any(r["wildcard"] for r in listing) else "trust"
         answer = typer.prompt(f"type `{word}` to trust these rules", default="", show_default=False)

@@ -261,7 +261,7 @@ lowering completion.
 | `panda policy check <action> <resource>` | Evaluate one action. |
 | `panda policy explain <action> <resource>` | Show the matching rules, and the built-in rules an untrusted workspace policy is checked against (`baseline_rules`). |
 | `panda policy show` | Print the effective policy. |
-| `panda policy trust [--show] [--yes] [--revoke]` | List what trusting a workspace policy would loosen (its `allow` and `ask` rules beyond the built-in ones, built-in rules moved out of order, and built-in `deny`/`ask` rules it leaves out); trust exactly the revision shown (typed confirmation, `--yes` for scripts) or withdraw trust. |
+| `panda policy trust [--show] [--yes] [--sha256 <digest>] [--revoke]` | List what trusting a workspace policy would loosen (its `allow` and `ask` rules beyond the built-in ones, built-in rules moved out of order, and built-in `deny`/`ask` rules it leaves out); trust exactly the revision shown (typed confirmation, or `--yes --sha256 <policy_sha256 from --show>` for scripts, which refuses any other revision) or withdraw trust. |
 | `panda auth set` | Store a provider key outside the workspace (prompted by default; an exported variable still wins). |
 | `panda auth status` | Show where the key would come from. Never prints it. |
 | `panda auth clear` | Remove the stored key. |

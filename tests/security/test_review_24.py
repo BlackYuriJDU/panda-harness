@@ -924,3 +924,88 @@ def test_a_linked_lock_folder_is_refused(workspace, tmp_path) -> None:
     with pytest.raises(Exception, match="symbolic link"):
         registry._registry_lock("numbers")
     assert list(outside.iterdir()) == []
+
+
+# ---- fourth review ---------------------------------------------------------------
+
+
+def test_scripted_trust_is_bound_to_the_reviewed_digest(workspace) -> None:
+    import json
+
+    from typer.testing import CliRunner
+
+    from panda_cli.main import app
+    from panda_core.trust import is_trusted
+
+    _policy_file(workspace, [_PYTEST])
+    base = ["policy", "trust", "--root", str(workspace.root), "--json"]
+    shown = json.loads(CliRunner().invoke(app, [*base, "--show"]).stdout)["policy_sha256"]
+    _policy_file(workspace, [_PYTEST, _WILD])  # changed between --show and --yes
+    refused = CliRunner().invoke(app, [*base, "--yes", "--sha256", shown])
+    assert refused.exit_code == 2 and not is_trusted(workspace.root, workspace.policy_path)
+    current = json.loads(CliRunner().invoke(app, [*base, "--show"]).stdout)["policy_sha256"]
+    accepted = CliRunner().invoke(app, [*base, "--yes", "--sha256", current])
+    assert accepted.exit_code == 0 and is_trusted(workspace.root, workspace.policy_path)
+
+
+@pytest.mark.skipif(__import__("sys").platform == "win32", reason="symlinks")
+def test_a_linked_set_aside_folder_is_refused(tmp_path, monkeypatch) -> None:
+    from panda_core.errors import SessionIntegrityError
+
+    session, reopened = _set_aside_session(tmp_path, monkeypatch)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    victim = outside / f"{session.session_id}.jsonl"
+    victim.write_bytes(b"keep\nvaluable-tail")
+    reopened.set_aside_path.parent.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(SessionIntegrityError, match="linked set-aside folder"):
+        reopened.recover(set_aside=True)
+    assert victim.read_bytes() == b"keep\nvaluable-tail"
+
+
+def test_a_line_cut_short_by_a_crash_is_set_aside(tmp_path, monkeypatch) -> None:
+    from panda_core.errors import SessionIntegrityError
+    from panda_core.session import SessionLog
+
+    session = SessionLog.create(tmp_path / "s", label="t")
+    session.append("note", {"i": 1})
+    with open(session.path, "ab") as handle:
+        handle.write(b'{"seq":3,"ty')  # a write the process never finished
+    log = SessionLog.open(session.path, strict=False)
+    with pytest.raises(SessionIntegrityError, match="cut short"):
+        log.recover()
+    assert log.recover(set_aside=True) is True
+    reopened = SessionLog.open(session.path)
+    assert reopened.verify().ok
+    marker = list(reopened.events())[-1]
+    assert marker.type == "session.recovered" and marker.data["torn_bytes"] == 12
+    torn = reopened.set_aside_path.parent / f"{session.session_id}.torn"
+    assert torn.read_bytes() == b'{"seq":3,"ty\n'
+
+
+def test_a_cancelled_registry_write_commits_nothing(tmp_path) -> None:
+    import threading
+
+    from panda_core.atomic import file_lock
+    from panda_core.tools import _locked_in_thread
+
+    lock = tmp_path / "r.lock"
+    wrote: list[str] = []
+
+    def work(stop: threading.Event) -> None:
+        with file_lock(lock):
+            if not stop.is_set():
+                wrote.append("record")
+
+    async def scenario() -> None:
+        with file_lock(lock):
+            task = asyncio.create_task(_locked_in_thread(work))
+            await asyncio.sleep(0.2)
+            task.cancel()
+            await asyncio.sleep(0.1)  # still waiting: the lock is held here
+            assert not task.done()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+    assert wrote == []
