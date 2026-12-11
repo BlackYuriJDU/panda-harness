@@ -149,10 +149,41 @@ gateway (the PLE competition). Every change is opt-in; defaults are unchanged.
   files, and the git commands that run unattended are rebuilt by
   `panda_core.gitsafe` so repository hooks, filters, external diff and
   textconv drivers cannot run.
-- `--auto` sends every shell command to a person until shell effects are
-  classified; edits inside write scopes are still approved.
+- `--auto` approves by effect class, read from the classified command and never
+  from a rule id: edits, `validate` and local checks (`pytest`, `ruff`, `mypy`,
+  `python -m ...`). Publishing in any spelling or wrapper, network programs and
+  unclassified commands need a person; `approval.decision` records `decided_by`
+  and `effect_class`.
 - Child output that is not UTF-8 is decoded in the Windows code page.
 - CI runs the full test matrix on every branch push.
+- A workspace policy only tightens the built-in policy unless the user trusts
+  it with `panda policy trust`; a shell `allow` matches argv tokens, never the
+  joined text. Git path operands are checked from the command's directory.
+- Tool results are redacted before they reach the provider. The redactor covers
+  more token formats, URL passwords, cookies, JWTs and any PEM, PGP or encrypted
+  private key in linear time; a read-denied file never appears in an approval
+  diff, and child processes inherit an allowlist of variables.
+- Workspace instructions are untrusted data in their own block, and only the
+  workspace folder name reaches the provider.
+- Workspace files are opened without following links end to end; discovery is
+  bounded and `panda init` is link-safe; the session tail is re-read and
+  re-hashed, and a closed session stays closed.
+- Tool arguments are validated against the advertised JSON Schema; every tool
+  and parameter is described and pinned in `tests/golden/tools.json`.
+- Every tool result has a budget; `read_file` says where to resume, and `grep`,
+  `list_files` and the claim tools say when a result is incomplete. Blocked
+  results tell the model what to do next.
+- A turn that runs out of steps is warned before its last step and ends with a
+  summary reply whose tool calls are not run.
+- A stream is complete only on its protocol's own ending, and only listed stop
+  reasons are complete; tool-call ids are unique and every call is paired with
+  a result on every protocol.
+- `panda run` prints one JSON object and exits `7` for a limit and `5` when an
+  action was blocked. `policy_check` offers only enforced actions; the unused
+  `git`, `spend` and `release-build` rule families are gone.
+- MCP tools, `grep` and `list_files` do their file work off the event loop.
+- The Rust spike mirrors the argv classifier and the tool result budgets; its
+  policy shadow matches the Python oracle on generated commands.
 
 ### Added
 
