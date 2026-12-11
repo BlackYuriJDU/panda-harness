@@ -119,7 +119,11 @@ def validator_sha256(root: Path, script: Path) -> str | None:
         # A FIFO or device would block the event loop on open; hash files only.
         if not path.is_file():
             return None
-        return hashlib.sha256(path.read_bytes()).hexdigest()
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
     except (OSError, ConfigError):
         return None
 
