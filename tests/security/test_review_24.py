@@ -212,3 +212,108 @@ def test_replayed_anthropic_tool_uses_follow_renamed_ids() -> None:
 def test_deeply_nested_tool_arguments_do_not_abort_the_replay() -> None:
     assert _tool_input("[" * 100_000 + "]" * 100_000) == {}
     assert _tool_input('{"a": 1}') == {"a": 1}
+
+
+# ---- policy trust ---------------------------------------------------------------
+
+
+def _policy_file(workspace, rules) -> None:
+    import json
+
+    workspace.policy_path.write_text(
+        json.dumps({"schema_version": 1, "default": "ask", "rules": rules}), encoding="utf-8"
+    )
+
+
+_PYTEST = {"id": "lab-pytest", "actions": ["shell"], "resources": ["pytest *"], "effect": "allow"}
+_WILD = {"id": "corpus-write", "actions": ["write"], "resources": ["*"], "effect": "allow"}
+
+
+def test_trust_is_granted_only_for_the_revision_that_was_shown(workspace) -> None:
+    from panda_core.policy import load_policy
+    from panda_core.trust import PolicyChangedError, grant, is_trusted
+
+    _policy_file(workspace, [_PYTEST])
+    shown = load_policy(workspace.policy_path).source_sha256
+    _policy_file(workspace, [_PYTEST, _WILD])
+    with pytest.raises(PolicyChangedError):
+        grant(workspace.root, workspace.policy_path, expected_sha256=shown)
+    assert not is_trusted(workspace.root, workspace.policy_path)
+    workspace.policy_path.unlink()
+    with pytest.raises(PolicyChangedError):
+        grant(workspace.root, workspace.policy_path, expected_sha256=shown)
+
+
+def test_the_cli_refuses_trust_when_the_file_changes_during_review(workspace, monkeypatch):
+
+    from typer.testing import CliRunner
+
+    import panda_core.trust as trust
+    from panda_cli.main import app
+
+    _policy_file(workspace, [_PYTEST])
+    real = trust.dropped_rules
+
+    def swap(policy):
+        _policy_file(workspace, [_PYTEST, _WILD])  # a writer replaces the file mid-review
+        return real(policy)
+
+    monkeypatch.setattr(trust, "dropped_rules", swap)
+    command = ["policy", "trust", "--root", str(workspace.root), "--yes", "--json"]
+    result = CliRunner().invoke(app, command)
+    assert result.exit_code == 2, result.output
+    assert "changed after it was shown" in result.output
+    assert not trust.is_trusted(workspace.root, workspace.policy_path)
+
+
+def test_the_engine_checks_trust_against_the_rules_it_enforces(workspace) -> None:
+    from panda_core.policy import load_policy
+    from panda_core.trust import grant
+
+    _policy_file(workspace, [_PYTEST])
+    trusted = load_policy(workspace.policy_path)
+    grant(workspace.root, workspace.policy_path)
+    _policy_file(workspace, [_PYTEST, _WILD])
+    later = load_policy(workspace.policy_path)
+    # The trusted revision was replaced after it was parsed: its rules stay trusted,
+    # and the new revision's rules are not trusted because the file now matches it.
+    assert engine_for(workspace, trusted, from_file=True).baseline is None
+    assert engine_for(workspace, later, from_file=True).baseline is not None
+    _policy_file(workspace, [_PYTEST])
+    assert engine_for(workspace, later, from_file=True).baseline is not None
+
+
+def test_the_trust_preview_lists_ask_rules_and_reordered_built_ins() -> None:
+    from panda_core.trust import loosening_rules
+
+    built_in = list(default_policy().rules)
+    ask = _rule("lab-delete", ["delete"], ["scratch/*"], "ask")
+    assert loosening_rules(Policy(rules=(*built_in, ask))) == [ask]
+    scopes = next(r for r in built_in if r.id == "write-scopes")
+    release = next(r for r in built_in if r.id == "write-release")
+    moved = [r for r in built_in if r not in {scopes, release}]
+    index = built_in.index(scopes)
+    moved[index:index] = [release, scopes]
+    found = {r.id for r in loosening_rules(Policy(rules=tuple(moved)))}
+    assert {"write-scopes", "write-release"} <= found
+    assert loosening_rules(Policy(rules=tuple(built_in))) == []
+
+
+def test_grant_and_revoke_take_the_store_lock(workspace, tmp_path) -> None:
+    import threading
+
+    from panda_core.atomic import file_lock
+    from panda_core.trust import _lock_path, grant, is_trusted, revoke
+
+    _policy_file(workspace, [_PYTEST])
+    done = threading.Event()
+    with file_lock(_lock_path()):
+        worker = threading.Thread(
+            target=lambda: (grant(workspace.root, workspace.policy_path), done.set())
+        )
+        worker.start()
+        time.sleep(0.3)
+        assert not done.is_set()  # the grant waits for the store
+    worker.join(5)
+    assert done.is_set() and is_trusted(workspace.root, workspace.policy_path)
+    assert revoke(workspace.root) and not is_trusted(workspace.root, workspace.policy_path)

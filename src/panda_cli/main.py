@@ -1337,7 +1337,13 @@ def policy_trust(
     """
 
     from panda_core.policy import load_policy
-    from panda_core.trust import grant, is_trusted, is_wildcard, loosening_rules
+    from panda_core.trust import (
+        dropped_rules,
+        grant,
+        is_trusted_digest,
+        is_wildcard,
+        loosening_rules,
+    )
     from panda_core.trust import revoke as drop
 
     workspace = _load_workspace(root)
@@ -1353,14 +1359,20 @@ def policy_trust(
             "this workspace has no policy file; the built-in policy applies",
             hint="nothing to trust",
         )
+    # Everything below, the grant included, is about this one parsed revision.
     policy = load_policy(workspace.policy_path)
+    digest = str(policy.source_sha256)
     rules = loosening_rules(policy)
-    trusted = is_trusted(workspace.root, workspace.policy_path)
+    dropped = dropped_rules(policy) if rules else []
+    trusted = is_trusted_digest(workspace.root, digest)
     listing = [
-        {**rule.to_dict(), "wildcard": is_wildcard(rule)} for rule in rules
-    ]
+        {**rule.to_dict(), "wildcard": is_wildcard(rule), "change": rule.effect}
+        for rule in rules
+    ] + [{**rule.to_dict(), "wildcard": False, "change": "dropped"} for rule in dropped]
     if json_output and (show or not yes):
-        render.print_json({"ok": True, "trusted": trusted, "loosening_rules": listing})
+        render.print_json(
+            {"ok": True, "trusted": trusted, "policy_sha256": digest, "loosening_rules": listing}
+        )
         return
     if not json_output:
         render.trust_listing(workspace.policy_path, listing, trusted=trusted)
@@ -1383,7 +1395,7 @@ def policy_trust(
         if answer.strip() != word:
             typer.echo("not trusted")
             raise typer.Exit(code=5)
-    digest = grant(workspace.root, workspace.policy_path)
+    digest = grant(workspace.root, workspace.policy_path, expected_sha256=digest)
     if json_output:
         render.print_json({"ok": True, "trusted": True, "policy_sha256": digest})
     else:

@@ -34,9 +34,12 @@ def test_show_lists_what_trust_would_allow_and_changes_nothing(workspace) -> Non
     assert result.exit_code == 0, result.output
     payload = json.loads(result.stdout)
     assert payload["trusted"] is False
-    assert {r["id"]: r["wildcard"] for r in payload["loosening_rules"]} == {
+    listed = payload["loosening_rules"]
+    assert {r["id"]: r["wildcard"] for r in listed if r["change"] != "dropped"} == {
         "corpus-shell": True, "lab-pytest": False,
     }
+    # The file leaves out the built-in deny rules; trusting it would drop them too.
+    assert "delete-default-deny" in {r["id"] for r in listed if r["change"] == "dropped"}
     assert not is_trusted(workspace.root, workspace.policy_path)
 
 

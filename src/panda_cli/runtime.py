@@ -320,7 +320,7 @@ def _policy_state(policy: Any, from_file: bool, engine: Any) -> dict[str, Any]:
     if not from_file:
         return {"source": "built-in", "trusted": None, "ignored_allow_rules": 0}
     trusted = engine.baseline is None
-    ignored = 0 if trusted else len(loosening_rules(policy))
+    ignored = 0 if trusted else sum(r.effect == "allow" for r in loosening_rules(policy))
     return {"source": "file", "trusted": trusted, "ignored_allow_rules": ignored}
 
 

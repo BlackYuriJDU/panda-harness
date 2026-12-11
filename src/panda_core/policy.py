@@ -9,6 +9,7 @@ away. An `ask` decision outside an interactive prompt is a denial.
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import posixpath
 import shlex
@@ -90,6 +91,9 @@ class Policy:
     rules: tuple[PolicyRule, ...]
     default: Literal["allow", "deny", "ask"] = "ask"
     schema_version: int = _SCHEMA_VERSION
+    # SHA-256 of the exact text these rules were parsed from (a workspace file),
+    # so trust is checked against the snapshot that is enforced, not a later read.
+    source_sha256: str | None = field(default=None, compare=False, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -407,10 +411,9 @@ def load_policy(path: Path) -> Policy:
             f"policy file is larger than {MAX_POLICY_BYTES} bytes: {path}",
             hint="a policy is a short list of rules; trim the file",
         )
+    text = read_workspace_file(path.parent.parent, path, max_bytes=MAX_POLICY_BYTES + 1)
     try:
-        raw = json.loads(
-            read_workspace_file(path.parent.parent, path, max_bytes=MAX_POLICY_BYTES + 1)
-        )
+        raw = json.loads(text)
     except json.JSONDecodeError as exc:
         raise ConfigError(f"invalid policy JSON in {path}: {exc.msg}") from exc
     try:
@@ -428,7 +431,12 @@ def load_policy(path: Path) -> Policy:
         rules = [_parse_rule(index, item) for index, item in enumerate(raw.get("rules", []))]
     except (KeyError, TypeError, ValueError) as exc:
         raise ConfigError(f"invalid policy in {path}: {exc}") from exc
-    return Policy(rules=tuple(rules), default=default, schema_version=version)
+    return Policy(
+        rules=tuple(rules),
+        default=default,
+        schema_version=version,
+        source_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+    )
 
 
 _RULE_KEYS = frozenset({"id", "actions", "resources", "effect", "risk", "reason"})
@@ -937,10 +945,14 @@ def engine_for(workspace: Any, policy: Policy, *, from_file: bool) -> PolicyEngi
     can only tighten the built-in policy. The configured validator is protected.
     """
 
-    from panda_core.trust import is_trusted  # local: trust reads user state
+    from panda_core.trust import is_trusted_digest  # local: trust reads user state
 
     baseline = None
-    if from_file and not is_trusted(workspace.root, workspace.policy_path):
+    # Trust is checked against the digest of the text these rules came from: a
+    # second read could see another revision than the one being enforced.
+    if from_file and not (
+        policy.source_sha256 and is_trusted_digest(workspace.root, policy.source_sha256)
+    ):
         baseline = default_policy()
     protected: list[str] = []
     try:

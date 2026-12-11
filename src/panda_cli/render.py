@@ -241,7 +241,27 @@ def trust_listing(path: Any, rules: list[dict[str, Any]], *, trusted: bool) -> N
     if not rules:
         output.print(Text("no allow rule beyond the built-in policy", style=WHITE_SHADOW))
         return
-    output.print(Text("trusting turns these into allow, without approval:", style=WHITE))
+    headings = {
+        "allow": "trusting allows these without approval:",
+        "ask": "trusting asks for approval here, where the built-in policy may deny:",
+        "dropped": "trusting drops these built-in rules (they apply while untrusted):",
+    }
+    for change, heading in headings.items():
+        group = [rule for rule in rules if rule.get("change", "allow") == change]
+        if group:
+            output.print(Text(heading, style=WHITE))
+            _trust_rules(output, group)
+    output.print(
+        Text(
+            "the floor (secrets, control plane, .git, destructive commands) still applies",
+            style=WHITE_SHADOW,
+        )
+    )
+
+
+def _trust_rules(output: Any, rules: list[dict[str, Any]]) -> None:
+    from panda_core.display import sanitize_display
+
     for rule in rules:
         line = Text("  ")
         line.append("! " if rule["wildcard"] else "- ", style=AMBER if rule["wildcard"] else WHITE)
@@ -252,12 +272,6 @@ def trust_listing(path: Any, rules: list[dict[str, Any]], *, trusted: bool) -> N
         if rule["wildcard"]:
             line.append("  everything for this action", style=AMBER)
         output.print(line)
-    output.print(
-        Text(
-            "the floor (secrets, control plane, .git, destructive commands) still applies",
-            style=WHITE_SHADOW,
-        )
-    )
 
 
 def rules_table(rules: Iterable[Any], decision: Any | None = None) -> None:
