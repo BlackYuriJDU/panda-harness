@@ -136,3 +136,59 @@ def test_auto_validate_obeys_a_validate_deny(workspace) -> None:
     registry, _ = make_registry(workspace)
     report = asyncio.run(registry._auto_validate())
     assert report is not None and report.get("skipped") is True
+
+
+def _secret_dir_engine() -> PolicyEngine:
+    rules = (
+        _rule("shell-default-ask", ["shell"], ["*"], "ask", "medium"),
+        _rule("read-default", ["read"], ["*"], "allow"),
+        _rule("read-secret-dir", ["read"], ["secret/*"], "deny", "high", "private notes"),
+    )
+    return PolicyEngine(Policy(rules=rules, default="ask"))
+
+
+def test_git_read_paths_are_checked_from_the_command_directory() -> None:
+    engine = _secret_dir_engine()
+    argv = ["git", "diff", "--", "data.txt"]
+    assert engine.decide_shell(argv).effect == "allow"
+    inside = engine.decide_shell(argv, cwd="secret")
+    assert inside.effect == "deny"
+    assert inside.rule_id == "read-secret-dir"
+    assert engine.decide_shell(argv, cwd="secret/").effect == "deny"
+    assert engine.decide_shell(["git", "diff", "--", "../secret/data.txt"], cwd="notes").effect != (
+        "allow"
+    )
+
+
+def test_run_shell_passes_its_directory_to_the_policy(workspace) -> None:
+    import asyncio
+
+    from panda_core.tools import ToolContext, ToolRegistry
+
+    (workspace.root / "secret").mkdir()
+    (workspace.root / "secret" / "data.txt").write_text("hidden\n", encoding="utf-8")
+    context = ToolContext(workspace=workspace, policy=_secret_dir_engine(), session=None)
+    result = asyncio.run(
+        ToolRegistry(context).call(
+            "run_shell", {"argv": ["git", "diff", "--", "data.txt"], "cwd": "secret"}
+        )
+    )
+    assert not result.ok
+    assert result.data.get("rule") == "read-secret-dir"
+
+
+def test_a_validator_in_a_dot_directory_is_protected(workspace) -> None:
+    from types import SimpleNamespace
+
+    from panda_core.policy import default_policy, engine_for
+
+    fake = SimpleNamespace(
+        root=workspace.root,
+        policy_path=workspace.policy_path,
+        config=SimpleNamespace(validator=".checks/validate.mjs"),
+    )
+    engine = engine_for(fake, default_policy(), from_file=False)
+    assert engine.decide("write", ".checks/validate.mjs").effect == "hard_deny"
+    assert engine.decide("write", ".checks/helper.mjs").effect == "hard_deny"
+    assert engine.decide("write", "checks/validate.mjs").effect != "hard_deny"
+

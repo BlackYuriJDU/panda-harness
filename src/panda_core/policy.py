@@ -10,10 +10,11 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import posixpath
 import shlex
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 from panda_core.atomic import atomic_write_json
@@ -662,7 +663,9 @@ class PolicyEngine:
             return self.decide_shell(_split(resource), text=resource)
         return self._decide_rules(action, resource)
 
-    def decide_shell(self, argv: Sequence[str], *, text: str | None = None) -> Decision:
+    def decide_shell(
+        self, argv: Sequence[str], *, text: str | None = None, cwd: str = ""
+    ) -> Decision:
         """Decide a command from its argv: rules first, then the token classifier.
 
         Rules may only ask or deny a shell command, except a trusted workspace allow,
@@ -680,7 +683,7 @@ class PolicyEngine:
         if verdict is None:
             return replace(base, effect_class="exec_unknown")
         worst = verdict
-        for path in verdict.read_paths:
+        for path in _read_targets(verdict.read_paths, cwd):
             read = self._decide_rules("read", path)
             if read.effect != "allow":
                 worst = _stricter_verdict(
@@ -871,6 +874,25 @@ def _stricter(first: Decision, second: Decision) -> Decision:
     return second if key_second > key_first else first
 
 
+def _read_targets(paths: Sequence[str], cwd: str) -> list[str]:
+    """Each git path operand as written and as git resolves it from `cwd`.
+
+    `git diff -- data.txt` run in `secret/` reads `secret/data.txt`, so the read
+    rules must see that path; the bare operand is kept too, so a pattern such as
+    `*.env` still applies.
+    """
+
+    base = cwd.replace("\\", "/").strip("/")
+    targets: list[str] = []
+    for path in paths:
+        targets.append(path)
+        if base and base != ".":
+            joined = posixpath.normpath(posixpath.join(base, path.replace("\\", "/")))
+            if joined not in targets:
+                targets.append(joined)
+    return targets
+
+
 def _stricter_verdict(first: ShellVerdict, second: ShellVerdict) -> ShellVerdict:
     return second if SEVERITY[second.effect] > SEVERITY[first.effect] else first
 
@@ -895,9 +917,11 @@ def engine_for(workspace: Any, policy: Policy, *, from_file: bool) -> PolicyEngi
         baseline = default_policy()
     protected: list[str] = []
     try:
-        validator = Path(workspace.config.validator)
-        rel = validator.as_posix().lstrip("./")
-        if rel and not validator.is_absolute() and ".." not in validator.parts:
+        # PurePosixPath already drops `./` segments; stripping "./" characters would
+        # turn `.checks/validate.mjs` into `checks/validate.mjs` and protect nothing.
+        validator = PurePosixPath(str(workspace.config.validator).replace("\\", "/"))
+        rel = validator.as_posix()
+        if rel not in {"", "."} and not validator.is_absolute() and ".." not in validator.parts:
             protected.append(rel)
             if validator.parent.as_posix() not in {"", "."}:
                 protected.append(f"{validator.parent.as_posix()}/*")

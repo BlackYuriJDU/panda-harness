@@ -341,7 +341,9 @@ async def _authorize(
     payload_sha256: str = "",
 ) -> tuple[Decision | None, ToolResult | None]:
     decision = (
-        ctx.policy.decide_shell(argv) if argv is not None else ctx.policy.decide(action, resource)
+        ctx.policy.decide_shell(argv, cwd=cwd)
+        if argv is not None
+        else ctx.policy.decide(action, resource)
     )
     if decision.effect == "allow":
         return decision, None
