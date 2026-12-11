@@ -315,7 +315,8 @@ def default_policy() -> Policy:
 # Actions a tool or the agent really consults, and actions the default policy declares but
 # nothing consults yet. A rule for a planned action protects nothing today (DEAD-001): a
 # `release-publish` hard deny, for instance, guards a tool that does not exist.
-ENFORCED_ACTIONS = frozenset({"read", "write", "edit", "shell", "validate"})
+# `tool` is consulted by the MCP client broker before it calls a server tool.
+ENFORCED_ACTIONS = frozenset({"read", "write", "edit", "shell", "validate", "tool"})
 PLANNED_ACTIONS = frozenset(
     {
         "delete",
@@ -325,7 +326,6 @@ PLANNED_ACTIONS = frozenset(
         "websearch",
         "release",
         "spend",
-        "tool",
         "question",
         "external_read",
         "external_write",

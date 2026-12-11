@@ -121,7 +121,8 @@ def test_the_contract_names_the_categories_it_hard_denies() -> None:
 
 # --------------------------------------------------------------------------- versions
 def test_the_readme_names_the_current_version() -> None:
-    status = "\n".join((ROOT / "README.md").read_text(encoding="utf-8").splitlines()[:14])
+    lines = (ROOT / "README.md").read_text(encoding="utf-8").splitlines()
+    status = next((line for line in lines if line.startswith("**Status:**")), "")
     assert __version__ in status, "README status line does not name the current version"
 
 

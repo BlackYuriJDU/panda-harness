@@ -246,10 +246,12 @@ lowering completion.
 | `panda` / `panda chat` | Open the cockpit; `--plain` opens the line REPL. |
 | `panda status` | Read-only workspace, provider, model, and last-session summary. |
 | `panda init` | Initialize or update a workspace (legacy OpenCode export is opt-in). |
+| `panda setup` | First-run wizard: scaffold and init, resolve the API key without echoing it, then run `doctor`; `--no-input` never prompts. |
 | `panda doctor` | Read-only diagnostics. `--validate` also runs the validator. |
 | `panda validate` | Run the canonical validator. |
 | `panda models` | List the provider catalogue with protocol, callable state, and key state. |
 | `panda run "<task>"` | Run one task headless through the agent loop. |
+| `panda bench` | Run the offline benchmark cases and compare them with `bench/baseline.json` (see §4.3). |
 | `panda session start` | Create a hash-chained session ledger. |
 | `panda session list` | List sessions, newest first. |
 | `panda session show <id>` | Show events and verification state. |
@@ -604,6 +606,10 @@ keeps the task text and the assistant's prose out of the ledger (see §4.1).
 | `approval.request` / `approval.decision` | agent | An `ask` and its answer. |
 | `context.trim` | agent | Messages removed from the model context, with their hashes. |
 | `error` | agent | A typed error that ended the turn. |
+| `budget.exceeded` | agent | `--max-tokens` or `--max-cost` stopped the run. |
+| `hook.message` | agent | Text a hook appended to the conversation (hashed under `--private`). |
+| `tool.repair` | agent | A malformed tool call was sent back to the model once for repair. |
+| `mcp.call` | MCP client broker | A call to a tool on a configured MCP server, with its result state. |
 | `run.start` / `run.plan` / `run.end` / `run.error` | `panda run` | The headless run (`run.plan` for `--dry-run`). |
 | `validate.start` / `validate.result` / `validate.error` | `panda validate`, MCP | A validator run. |
 | `mcp.connect` / `policy.decision` / `note` | MCP service | An MCP connection, a denied or checked policy decision, a note. |
