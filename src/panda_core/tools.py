@@ -598,7 +598,10 @@ class ToolRegistry:
         except ToolInputError as exc:
             return _fail(name, str(exc), data={"code": "invalid_input"})
         except PandaError as exc:
-            return _fail(name, exc.message, data={"code": exc.code, **(exc.details or {})})
+            extra = {"hint": exc.hint} if exc.hint else {}
+            return _fail(
+                name, exc.message, data={"code": exc.code, **(exc.details or {}), **extra}
+            )
         except OSError as exc:
             return _fail(name, f"filesystem error: {exc.strerror or exc}")
         except (ValueError, TypeError) as exc:

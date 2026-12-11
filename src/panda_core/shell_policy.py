@@ -40,6 +40,26 @@ _GIT_FLAG_GLOBALS = frozenset(
     {"--no-pager", "-P", "-p", "--paginate", "--bare", "--no-optional-locks", "--no-advice"}
 )
 _READ_ONLY = frozenset({"status", "diff", "log", "show"})
+# Read-only git options whose value is the next argument, never a path.
+_GIT_VALUE_FLAGS = frozenset(
+    {
+        "--grep",
+        "--author",
+        "--committer",
+        "--since",
+        "--until",
+        "--after",
+        "--before",
+        "--format",
+        "--pretty",
+        "--date",
+        "--max-count",
+        "--skip",
+        "-n",
+        "-S",
+        "-G",
+    }
+)
 _FORBIDDEN_READ_FLAGS = (("--output", 5), ("--no-index", 7), ("--ext-diff", 5))
 _FIND_ACTIONS = frozenset({"-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fls"})
 _SAFE_FLAG = re.compile(
@@ -150,7 +170,15 @@ def _read_only(rest: Sequence[str], config: bool) -> ShellVerdict:
     effect, reason, rule = "allow", "read-only git command", "shell-git-readonly"
     paths: list[str] = []
     after_separator = False
+    takes_value = False
     for arg in rest:
+        if takes_value:
+            # The value of `--grep x`, `--author x`... is not a path operand.
+            takes_value = False
+            continue
+        if not after_separator and arg in _GIT_VALUE_FLAGS:
+            takes_value = True
+            continue
         if arg == "--" and not after_separator:
             after_separator = True
             continue
