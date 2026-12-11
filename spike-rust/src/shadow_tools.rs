@@ -136,7 +136,7 @@ fn list_files(root: &Path, policy: &PolicyDoc, arguments: &Value) -> (bool, Stri
     }
     let segments: Vec<&str> = pattern.split('/').filter(|part| !part.is_empty()).collect();
     let mut found = Vec::new();
-    collect(root, &segments, &mut found, limit);
+    collect(root, root, &segments, &mut found, limit);
     let mut entries = Vec::new();
     let mut omitted = 0usize;
     for candidate in found {
@@ -183,7 +183,22 @@ fn readable_by_policy(root: &Path, policy: &PolicyDoc, candidate: &Path, relativ
     resolved == relative || decide(policy, "read", &resolved).effect == "allow"
 }
 
-fn collect(base: &Path, segments: &[&str], out: &mut Vec<PathBuf>, limit: usize) {
+/// Mirrors `_iter_files`: a candidate whose target resolves outside the workspace
+/// is skipped before it can take one of the `limit` slots.
+fn inside_root(root: &Path, path: &Path) -> bool {
+    match (path.canonicalize(), root.canonicalize()) {
+        (Ok(target), Ok(real_root)) => target.starts_with(real_root),
+        _ => false,
+    }
+}
+
+fn collect(
+    root: &Path,
+    base: &Path,
+    segments: &[&str],
+    out: &mut Vec<PathBuf>,
+    limit: usize,
+) {
     if out.len() >= limit || segments.is_empty() {
         return;
     }
@@ -202,9 +217,11 @@ fn collect(base: &Path, segments: &[&str], out: &mut Vec<PathBuf>, limit: usize)
             }
             let path = entry.path();
             if rest.is_empty() {
-                out.push(path);
+                if inside_root(root, &path) {
+                    out.push(path);
+                }
             } else if path.is_dir() {
-                collect(&path, rest, out, limit);
+                collect(root, &path, rest, out, limit);
             }
             if out.len() >= limit {
                 return;
@@ -213,11 +230,11 @@ fn collect(base: &Path, segments: &[&str], out: &mut Vec<PathBuf>, limit: usize)
     } else {
         let next = base.join(segment);
         if rest.is_empty() {
-            if next.exists() {
+            if next.exists() && inside_root(root, &next) {
                 out.push(next);
             }
         } else if next.is_dir() {
-            collect(&next, rest, out, limit);
+            collect(root, &next, rest, out, limit);
         }
     }
 }
