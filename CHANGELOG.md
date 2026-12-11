@@ -115,6 +115,16 @@ gateway (the PLE competition). Every change is opt-in; defaults are unchanged.
   policy allows), and `turn.end` carries a tree hash of `corpus/`.
 - `grep` runs the model's regex in an isolated child process that is killed
   after 10 seconds, so a pathological pattern cannot freeze the cockpit.
+- A provider stream that ends before its protocol's terminal event is a
+  `ProtocolError`, not a complete answer; SSE is parsed per event, and
+  generated tool-call ids stay unique across steps.
+- Replayed tool history is repaired for every protocol: a call with no result
+  gets an error result, orphan results are dropped, and a Gemini history never
+  starts with a model turn.
+- A validator report must include the nine unconditional checks and run them;
+  an empty, partial or all-skipped report is a contract failure. The validator
+  no longer inherits credentials from the environment. The scaffolded
+  validator reports all nine checks.
 
 ### Added
 
