@@ -6,6 +6,11 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 const MAX_READ_BYTES: u64 = 1_048_576;
+const RESULT_WINDOW_SHARE: f64 = 0.2;
+const RESULT_LIMIT_MAX: usize = 200_000;
+const RESULT_LIMIT_MIN: usize = 8_000;
+const LINE_LIMIT: usize = 2_000;
+const DEFAULT_CONTEXT_WINDOW: u64 = 131_072;
 const IGNORED_DIRS: [&str; 13] = [
     ".git",
     ".hg",
@@ -60,11 +65,44 @@ fn resolve_inside(root: &Path, value: &str) -> Result<(PathBuf, String), String>
     Ok((resolved, relative_text))
 }
 
+/// Mirrors `ToolContext.max_result_chars`: a fifth of the context window at about
+/// four characters per token, clamped (R2-408).
+fn max_result_chars(root: &Path) -> usize {
+    let window = fs::read_to_string(root.join(".panda").join("config.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|config| {
+            config
+                .pointer("/provider/context_window")
+                .and_then(Value::as_u64)
+        })
+        .unwrap_or(DEFAULT_CONTEXT_WINDOW);
+    let share = (window as f64 * 4.0 * RESULT_WINDOW_SHARE) as usize;
+    share.clamp(RESULT_LIMIT_MIN, RESULT_LIMIT_MAX)
+}
+
+/// Mirrors `_bounded`: no single result may exceed the per-result budget.
+fn bounded(result: (bool, String, Value), limit: usize) -> (bool, String, Value) {
+    let (ok, content, mut data) = result;
+    let size = content.chars().count();
+    if size <= limit {
+        return (ok, content, data);
+    }
+    let cut: String = content.chars().take(limit).collect();
+    let note = format!(
+        "\n[result truncated: {} of {size} characters omitted; narrow the request (a \
+         smaller range, a tighter pattern or a lower limit)]",
+        size - limit
+    );
+    if let Some(object) = data.as_object_mut() {
+        object.insert("result_truncated".into(), json!(true));
+        object.insert("result_chars".into(), json!(size));
+    }
+    (ok, cut + &note, data)
+}
+
 fn read_file(root: &Path, policy: &PolicyDoc, arguments: &Value) -> (bool, String, Value) {
-    let path_value = arguments
-        .get("path")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let path_value = arguments.get("path").and_then(Value::as_str).unwrap_or("");
     let (path, relative) = match resolve_inside(root, path_value) {
         Ok(value) => value,
         Err(error) => return failure("read_file", &error),
@@ -92,29 +130,70 @@ fn read_file(root: &Path, policy: &PolicyDoc, arguments: &Value) -> (bool, Strin
         .and_then(Value::as_u64)
         .unwrap_or(400)
         .clamp(1, 2_000) as usize;
-    let end = total.min(start.saturating_sub(1) + limit);
-    let numbered = (start..=end)
-        .filter(|number| *number <= total)
-        .map(|number| format!("{number:>5}  {}", lines[number - 1]))
-        .collect::<Vec<_>>()
-        .join("\n");
+    if start > total.max(1) {
+        return failure(
+            "read_file",
+            &format!("start_line {start} is past the end ({total} lines)"),
+        );
+    }
+    let last = total.min(start.saturating_sub(1) + limit);
+    // The result budget, less room for the header and the resume hint (R2-408).
+    let budget = max_result_chars(root).saturating_sub(200);
+    let mut rendered: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    let mut cut_lines = 0usize;
+    let mut end = start - 1;
+    for number in start..=last {
+        let mut line = lines[number - 1].to_string();
+        let length = line.chars().count();
+        if length > LINE_LIMIT {
+            let kept: String = line.chars().take(LINE_LIMIT).collect();
+            line = format!("{kept} [line cut: {} more chars]", length - LINE_LIMIT);
+            cut_lines += 1;
+        }
+        let entry = format!("{number:>5}  {line}");
+        let size = entry.chars().count();
+        if !rendered.is_empty() && used + size + 1 > budget {
+            break;
+        }
+        rendered.push(entry);
+        used += size + 1;
+        end = number;
+    }
     let header = format!("{relative}:{start}-{end} of {total} lines");
-    let body = if numbered.is_empty() {
+    let mut body = if rendered.is_empty() {
         format!("{header}\n(empty)")
     } else {
-        format!("{header}\n{numbered}")
+        format!("{header}\n{}", rendered.join("\n"))
     };
     let rule = decide(policy, "read", &relative).rule_id;
-    let data = json!({
+    let truncated = end < total;
+    let mut data = json!({
         "ok": true,
         "tool": "read_file",
         "path": relative,
         "total_lines": total,
         "start_line": start,
         "end_line": end,
-        "truncated": end < total,
+        "truncated": truncated,
         "rule": rule,
     });
+    if truncated {
+        data["next_start_line"] = json!(end + 1);
+        let reason = if end < last {
+            "the result budget"
+        } else {
+            "max_lines"
+        };
+        body.push_str(&format!(
+            "\n[truncated at line {end} by {reason}; call read_file with start_line={} to \
+             continue]",
+            end + 1
+        ));
+    }
+    if cut_lines > 0 {
+        data["lines_cut"] = json!(cut_lines);
+    }
     (true, body, data)
 }
 
@@ -141,9 +220,11 @@ fn list_files(root: &Path, policy: &PolicyDoc, arguments: &Value) -> (bool, Stri
         found: Vec::new(),
         omitted: 0,
         limit,
+        more: false,
     };
     collect(&mut listing, root, &segments);
     let omitted = listing.omitted;
+    let more = listing.more;
     let mut entries = Vec::new();
     for candidate in listing.found {
         let Ok(relative) = candidate.strip_prefix(root) else {
@@ -157,15 +238,22 @@ fn list_files(root: &Path, policy: &PolicyDoc, arguments: &Value) -> (bool, Stri
         });
     }
     let rule = decide(policy, "read", ".").rule_id;
-    let data = json!({
+    let mut data = json!({
         "ok": true,
         "tool": "list_files",
         "pattern": pattern,
         "count": entries.len(),
         "omitted_by_policy": omitted,
+        "truncated": more,
         "entries": entries,
         "rule": rule,
     });
+    if more {
+        // R2-402: a capped listing says so, and how to see the rest.
+        data["next_step"] = json!(format!(
+            "more than {limit} entries match; raise limit (max 2000) or narrow the pattern"
+        ));
+    }
     (true, serde_json::to_string(&data).unwrap_or_default(), data)
 }
 
@@ -202,6 +290,8 @@ struct Listing<'a> {
     found: Vec<PathBuf>,
     omitted: usize,
     limit: usize,
+    /// An accepted candidate arrived after `limit` were kept (R2-402).
+    more: bool,
 }
 
 impl Listing<'_> {
@@ -213,15 +303,18 @@ impl Listing<'_> {
             return;
         };
         let relative = relative.to_string_lossy().replace('\\', "/");
-        if readable_by_policy(self.root, self.policy, &path, &relative) {
-            self.found.push(path);
-        } else {
+        if !readable_by_policy(self.root, self.policy, &path, &relative) {
             self.omitted += 1;
+        } else if self.found.len() >= self.limit {
+            self.more = true;
+        } else {
+            self.found.push(path);
         }
     }
 
+    /// The walk stops once one accepted candidate past the limit was seen.
     fn full(&self) -> bool {
-        self.found.len() >= self.limit
+        self.more
     }
 }
 
@@ -312,15 +405,13 @@ pub fn shadow_tools(directory: &Path) -> Result<ToolsShadow, Box<dyn std::error:
             .get("tool")
             .and_then(Value::as_str)
             .ok_or("case is missing tool")?;
-        let arguments = case
-            .get("arguments")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        let (ok, content, data) = match tool {
+        let arguments = case.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        let result = match tool {
             "read_file" => read_file(&workspace, &policy, &arguments),
             "list_files" => list_files(&workspace, &policy, &arguments),
             other => failure(other, &format!("unknown tool: {other}")),
         };
+        let (ok, content, data) = bounded(result, max_result_chars(&workspace));
         let row = json!({
             "tool": tool,
             "arguments": arguments,
@@ -336,7 +427,9 @@ pub fn shadow_tools(directory: &Path) -> Result<ToolsShadow, Box<dyn std::error:
                 || expected_content.map(|text| !same_content(text, &content)) == Some(true)
                 || expected_data != Some(&data)
             {
-                mismatches.push(format!("{tool} case {index}: expected {expected_row}, got {row}"));
+                mismatches.push(format!(
+                    "{tool} case {index}: expected {expected_row}, got {row}"
+                ));
             }
         }
         results.push(row);
@@ -355,7 +448,10 @@ mod tests {
     fn workspace() -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("temp dir");
         let files = [
-            ("corpus/studies/a.md", "# A\nline two\nline three\nline four\n"),
+            (
+                "corpus/studies/a.md",
+                "# A\nline two\nline three\nline four\n",
+            ),
             ("corpus/studies/b.md", "# B\nonly line\n"),
             ("README.md", "# Shadow\n"),
         ];
@@ -422,5 +518,75 @@ mod tests {
         let (ok, _, data) = list_files(dir.path(), &policy(), &json!({"pattern": "*.md"}));
         assert!(ok);
         assert_eq!(data["entries"], json!(["README.md"]));
+    }
+
+    #[test]
+    fn read_file_says_where_to_resume_and_cuts_long_lines() {
+        let dir = workspace();
+        let (ok, content, data) = read_file(
+            dir.path(),
+            &policy(),
+            &json!({"path": "corpus/studies/a.md", "start_line": 2, "max_lines": 2}),
+        );
+        assert!(ok);
+        assert!(content.ends_with(
+            "[truncated at line 3 by max_lines; call read_file with start_line=4 to continue]"
+        ));
+        assert_eq!(data["next_start_line"], 4);
+        let (ok, content, _) = read_file(
+            dir.path(),
+            &policy(),
+            &json!({"path": "corpus/studies/a.md", "start_line": 9}),
+        );
+        assert!(!ok);
+        assert!(content.contains("start_line 9 is past the end (4 lines)"));
+        // A 1024-token window gives the 8 000-character floor: 3 lines of ~2 000 fit.
+        fs::create_dir_all(dir.path().join(".panda")).expect("dir");
+        fs::write(
+            dir.path().join(".panda/config.json"),
+            r#"{"provider": {"context_window": 1024}}"#,
+        )
+        .expect("config");
+        let long = format!("{}\n", "x".repeat(2_500)).repeat(10);
+        fs::write(dir.path().join("long.md"), long).expect("file");
+        let (ok, content, data) = read_file(dir.path(), &policy(), &json!({"path": "long.md"}));
+        assert!(ok);
+        assert_eq!(data["end_line"], 3);
+        // Python counts the cut line that did not fit too; the shadow mirrors it.
+        assert_eq!(data["lines_cut"], 4);
+        assert!(content.contains("[line cut: 500 more chars]"));
+        assert!(content.contains("by the result budget; call read_file with start_line=4"));
+    }
+
+    #[test]
+    fn list_files_says_when_more_entries_match() {
+        let dir = workspace();
+        let (ok, _, data) = list_files(
+            dir.path(),
+            &policy(),
+            &json!({"pattern": "corpus/studies/*.md", "limit": 1}),
+        );
+        assert!(ok);
+        assert_eq!(data["entries"], json!(["corpus/studies/a.md"]));
+        assert_eq!(data["truncated"], true);
+        assert!(data["next_step"]
+            .as_str()
+            .expect("hint")
+            .contains("more than 1 entries"));
+        let (_, _, data) = list_files(
+            dir.path(),
+            &policy(),
+            &json!({"pattern": "corpus/studies/*.md", "limit": 2}),
+        );
+        assert_eq!(data["truncated"], false);
+    }
+
+    #[test]
+    fn a_result_over_the_budget_is_cut_with_a_note() {
+        let result = (true, "y".repeat(20), json!({"ok": true}));
+        let (_, content, data) = bounded(result, 8);
+        assert!(content.starts_with("yyyyyyyy\n[result truncated: 12 of 20 characters"));
+        assert_eq!(data["result_truncated"], true);
+        assert_eq!(data["result_chars"], 20);
     }
 }

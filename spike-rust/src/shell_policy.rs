@@ -150,6 +150,35 @@ const SAFE_BRANCH_LONG: [&str; 13] = [
 ];
 const SAFE_BRANCH_LONG_MORE: [&str; 2] = ["points-at", "abbrev"];
 
+/// Programs that publish or send something outside the machine (R2-204).
+fn publish_subcommands(program: &str) -> &'static [&'static str] {
+    match program {
+        "twine" => &["upload", "register"],
+        "npm" => &[
+            "publish",
+            "unpublish",
+            "deprecate",
+            "dist-tag",
+            "owner",
+            "login",
+            "adduser",
+        ],
+        "pnpm" | "uv" | "poetry" | "flit" | "hatch" => &["publish"],
+        "yarn" => &["publish", "npm"],
+        "cargo" => &["publish", "yank", "owner", "login"],
+        "gem" => &["push", "yank", "owner"],
+        "docker" | "podman" => &["push", "login"],
+        _ => &[],
+    }
+}
+const GH_READ_ONLY: [&str; 5] = ["view", "list", "status", "diff", "checks"];
+const NETWORK: [&str; 12] = [
+    "curl", "wget", "scp", "sftp", "ssh", "rsync", "nc", "ncat", "netcat", "ftp", "telnet", "socat",
+];
+/// Local checks whose only effect is to run the workspace's own code and report.
+const LOCAL_TOOLS: [&str; 4] = ["pytest", "py.test", "ruff", "mypy"];
+const LOCAL_MODULES: [&str; 5] = ["pytest", "ruff", "mypy", "compileall", "unittest"];
+
 fn wrapper_value_options(program: &str) -> &'static [&'static str] {
     match program {
         "env" => &["-u", "--unset", "-C", "--chdir", "-S", "--split-string"],
@@ -425,6 +454,10 @@ fn git_subcommand(sub: &str, rest: &[String], config: bool, settings: &[String])
     }
     if sub == "clean" && force(rest) {
         return verdict("hard_deny", "shell-git-clean");
+    }
+    let has = |word: &str| rest.iter().any(|arg| arg == word);
+    if sub == "send-email" || (sub == "remote" && has("set-url") && has("--push")) {
+        return verdict("ask", "shell-git-push");
     }
     if sub == "branch" {
         return branch(rest, !positional.is_empty());
@@ -767,6 +800,25 @@ fn shell_string(args: &[String], depth: usize) -> Option<ShellVerdict> {
 }
 
 fn classify_program(program_name: &str, args: &[String]) -> Option<ShellVerdict> {
+    let words: Vec<&String> = args.iter().filter(|arg| !arg.starts_with('-')).collect();
+    let first = words.first().map(|word| word.as_str()).unwrap_or("");
+    if publish_subcommands(program_name).contains(&first) {
+        return Some(verdict("ask", "shell-publish"));
+    }
+    if program_name == "gh" && !(words.len() >= 2 && GH_READ_ONLY.contains(&words[1].as_str())) {
+        return Some(verdict("ask", "shell-publish"));
+    }
+    if NETWORK.contains(&program_name) {
+        return Some(verdict("ask", "shell-network"));
+    }
+    let local_module = program_name.starts_with("python")
+        && args.len() >= 2
+        && args[0] == "-m"
+        && LOCAL_MODULES.contains(&args[1].as_str());
+    if LOCAL_TOOLS.contains(&program_name) || local_module {
+        // Not an objection: the rules decide (the catch-all asks).
+        return Some(verdict("allow", "shell-local"));
+    }
     let recursive = short(args, 'r') || short(args, 'R') || long_any(args, "--recursive", 3);
     if program_name == "rm" && recursive {
         return Some(verdict("hard_deny", "shell-rm-recursive"));
@@ -889,9 +941,22 @@ mod tests {
             ("rm -rf /tmp/x", "hard_deny", "shell-rm-recursive"),
             ("find . -delete", "hard_deny", "shell-find-delete"),
             ("find . -exec rm {} ;", "ask", "shell-find-exec"),
+            ("git send-email x.patch", "ask", "shell-git-push"),
+            (
+                "git remote set-url --push origin x",
+                "ask",
+                "shell-git-push",
+            ),
+            ("npm publish", "ask", "shell-publish"),
+            ("gh pr merge 1", "ask", "shell-publish"),
+            ("gh pr view 1", "", ""),
+            ("curl https://x", "ask", "shell-network"),
+            ("python3 -m pytest -q", "allow", "shell-local"),
+            ("sudo docker push img", "ask", "shell-publish"),
         ];
         for (text, effect, id) in cases {
-            assert_eq!(rule(text), Some((effect.into(), id.into())), "{text}");
+            let expected = (!effect.is_empty()).then(|| (effect.into(), id.into()));
+            assert_eq!(rule(text), expected, "{text}");
         }
         let shell = vec!["bash".into(), "-c".into(), "echo hi && git push -f".into()];
         let found = classify_shell(&shell).expect("verdict");
