@@ -138,11 +138,16 @@ fn list_files(root: &Path, policy: &PolicyDoc, arguments: &Value) -> (bool, Stri
     let mut found = Vec::new();
     collect(root, &segments, &mut found, limit);
     let mut entries = Vec::new();
+    let mut omitted = 0usize;
     for candidate in found {
         let Ok(relative) = candidate.strip_prefix(root) else {
             continue;
         };
         let relative = relative.to_string_lossy().replace('\\', "/");
+        if !readable_by_policy(root, policy, &candidate, &relative) {
+            omitted += 1;
+            continue;
+        }
         entries.push(if candidate.is_dir() {
             format!("{relative}/")
         } else {
@@ -155,10 +160,27 @@ fn list_files(root: &Path, policy: &PolicyDoc, arguments: &Value) -> (bool, Stri
         "tool": "list_files",
         "pattern": pattern,
         "count": entries.len(),
+        "omitted_by_policy": omitted,
         "entries": entries,
         "rule": rule,
     });
     (true, serde_json::to_string(&data).unwrap_or_default(), data)
+}
+
+/// Mirrors `_readable_by_policy`: `read` must be plainly allowed under the
+/// entry's own name and, for a symlink, under its target as well.
+fn readable_by_policy(root: &Path, policy: &PolicyDoc, candidate: &Path, relative: &str) -> bool {
+    if decide(policy, "read", relative).effect != "allow" {
+        return false;
+    }
+    let (Ok(target), Ok(real_root)) = (candidate.canonicalize(), root.canonicalize()) else {
+        return false;
+    };
+    let Ok(resolved) = target.strip_prefix(&real_root) else {
+        return false;
+    };
+    let resolved = resolved.to_string_lossy().replace('\\', "/");
+    resolved == relative || decide(policy, "read", &resolved).effect == "allow"
 }
 
 fn collect(base: &Path, segments: &[&str], out: &mut Vec<PathBuf>, limit: usize) {
