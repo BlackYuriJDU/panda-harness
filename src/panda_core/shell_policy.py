@@ -40,7 +40,10 @@ _GIT_FLAG_GLOBALS = frozenset(
     {"--no-pager", "-P", "-p", "--paginate", "--bare", "--no-optional-locks", "--no-advice"}
 )
 _READ_ONLY = frozenset({"status", "diff", "log", "show"})
-# Read-only git options whose value is the next argument, never a path.
+# Read-only git options that always take the next argument as their value, so it
+# is never a path. Options whose value is optional or attached only (`--pretty`,
+# `--format=`, `--date=`) are left out: skipping a token there would hide a real
+# operand or a forbidden option from the checks below.
 _GIT_VALUE_FLAGS = frozenset(
     {
         "--grep",
@@ -50,11 +53,7 @@ _GIT_VALUE_FLAGS = frozenset(
         "--until",
         "--after",
         "--before",
-        "--format",
-        "--pretty",
-        "--date",
         "--max-count",
-        "--skip",
         "-n",
         "-S",
         "-G",
