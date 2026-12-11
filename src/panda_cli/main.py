@@ -1140,12 +1140,16 @@ def session_verify(
     if session_id:
         logs = [
             SessionLog.resolve(
-                workspace.sessions_dir, session_id, redact_enabled=workspace.config.logging.redact
+                workspace.sessions_dir,
+                session_id,
+                redact_enabled=workspace.config.logging.redact,
+                strict=False,
             )
         ]
     else:
+        # strict=False: a log with a damaged tail is opened so verify can report it.
         logs = [
-            SessionLog.open(path, redact_enabled=workspace.config.logging.redact)
+            SessionLog.open(path, redact_enabled=workspace.config.logging.redact, strict=False)
             for path in sorted(workspace.sessions_dir.glob("s_*.jsonl"))
         ]
     verifications = [log.verify() for log in logs]
@@ -1169,17 +1173,38 @@ def session_recover(
     session_id: str = typer.Argument(..., help="Session id or 'latest'."),
     root: Path | None = typer.Option(None, "--root", "-r", help="Corpus root (default: cwd)."),
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+    set_aside: bool = typer.Option(
+        False,
+        "--set-aside",
+        help="Move an unanchored event that cannot be adopted out of the log instead.",
+    ),
 ) -> None:
-    """Adopt a single event left unanchored by a crash and record `session.recovered`."""
+    """Adopt a single event left unanchored by a crash and record `session.recovered`.
+
+    An unanchored approval or policy decision, or an event dated out of order, is
+    never adopted. `--set-aside` keeps the anchored history, moves that event to
+    `<session>.set-aside.jsonl` and records it in `session.recovered`.
+    """
 
     workspace = _load_workspace(root)
     log = SessionLog.resolve(
         workspace.sessions_dir, session_id, redact_enabled=workspace.config.logging.redact
     )
-    recovered = log.recover()
+    before = log.set_aside_path.stat().st_size if log.set_aside_path.exists() else 0
+    recovered = log.recover(set_aside=set_aside)
+    moved = recovered and (
+        log.set_aside_path.exists() and log.set_aside_path.stat().st_size > before
+    )
     payload = {"ok": True, "session_id": log.session_id, "recovered": recovered}
+    if moved:
+        payload["set_aside"] = log.set_aside_path.name
     if json_output:
         render.print_json(payload)
+    elif moved:
+        typer.echo(
+            f"recovered {log.session_id}: the unanchored event was set aside in "
+            f"{log.set_aside_path.name} and recorded"
+        )
     elif recovered:
         typer.echo(f"recovered {log.session_id}: one unanchored event adopted and recorded")
     else:

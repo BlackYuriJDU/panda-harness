@@ -5,6 +5,10 @@ hash covers every regular file under `corpus/`, as (relative path, SHA-256 of th
 bytes), in sorted order, so two copies of the same corpus hash alike wherever they
 live. The ledger, `.panda/` and anything outside `corpus/` are not part of it.
 
+The walk stops after MAX_FILES files and skips files larger than MAX_FILE_BYTES or
+that vanish while it runs. Then `truncated` is set: the digest covers only the
+files it lists, so it cannot show that the whole corpus is unchanged.
+
 `git write-tree` is not used: it hashes the index, which misses unstaged work, and
 it writes objects into `.git`.
 """
@@ -58,6 +62,7 @@ def tree_hash(root: Path, cache: dict[str, tuple[object, ...]] | None = None) ->
 
     base = root / SCOPE
     entries: list[tuple[str, str]] = []
+    seen: set[str] = set()
     truncated = False
     if base.is_dir():
         for current, dirs, names in os.walk(base):
@@ -69,22 +74,34 @@ def tree_hash(root: Path, cache: dict[str, tuple[object, ...]] | None = None) ->
                 if len(entries) >= MAX_FILES:
                     truncated = True
                     break
-                stat = path.stat()
-                if stat.st_size > MAX_FILE_BYTES:
+                try:
+                    stat = path.stat()
+                    if stat.st_size > MAX_FILE_BYTES:
+                        truncated = True
+                        continue
+                    key = str(path)
+                    identity = (stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size, stat.st_ino)
+                    hit = cache.get(key) if cache is not None and _CACHE_TRUSTED else None
+                    if hit and tuple(hit[:4]) == identity:
+                        digest = str(hit[4])
+                    else:
+                        digest = file_sha256(path)
+                        # The cache is never read where it cannot be trusted, so
+                        # filling it there would only hold memory.
+                        if cache is not None and _CACHE_TRUSTED:
+                            cache[key] = (*identity, digest)
+                except OSError:
+                    # A file removed or replaced during the walk (a package update
+                    # under node_modules) leaves the hash incomplete, not the turn.
                     truncated = True
                     continue
-                key = str(path)
-                identity = (stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size, stat.st_ino)
-                hit = cache.get(key) if cache is not None and _CACHE_TRUSTED else None
-                if hit and tuple(hit[:4]) == identity:
-                    digest = str(hit[4])
-                else:
-                    digest = file_sha256(path)
-                    if cache is not None:
-                        cache[key] = (*identity, digest)
+                seen.add(key)
                 entries.append((path.relative_to(root).as_posix(), digest))
             if truncated and len(entries) >= MAX_FILES:
                 break
+    if cache is not None:
+        for stale in [key for key in cache if key not in seen]:
+            del cache[stale]
     outer = hashlib.sha256()
     for relative, digest in sorted(entries):
         outer.update(f"{relative}\0{digest}\n".encode())

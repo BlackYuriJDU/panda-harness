@@ -156,7 +156,14 @@ class SessionSummary:
 class SessionLog:
     """Single-writer-friendly append-only log; safe across processes via a lock."""
 
-    def __init__(self, path: Path, *, session_id: str | None = None, redact_enabled: bool = True):
+    def __init__(
+        self,
+        path: Path,
+        *,
+        session_id: str | None = None,
+        redact_enabled: bool = True,
+        strict: bool = True,
+    ):
         self.path = path.resolve()
         self.session_id = session_id or self.path.stem
         self.redact_enabled = redact_enabled
@@ -165,7 +172,16 @@ class SessionLog:
         self.anchor_path = self.path.with_suffix(".anchor.json")
         self.lock_path = self.path.with_suffix(".lock")
         self._tail_type: str | None = None
-        self._tail: tuple[int, str] | None = self._read_tail()
+        self._tail_ts: str | None = None
+        self._tail_closed = False
+        try:
+            self._tail: tuple[int, str] | None = self._read_tail()
+        except SessionIntegrityError:
+            # `session verify` opens a damaged log to report it; every write still
+            # re-reads the tail strictly under the lock.
+            if strict:
+                raise
+            self._tail = None
         self._size = self.path.stat().st_size if self.path.exists() else 0
 
     # ---- construction ----
@@ -197,13 +213,15 @@ class SessionLog:
         return log
 
     @classmethod
-    def open(cls, path: Path, *, redact_enabled: bool = True) -> SessionLog:
+    def open(cls, path: Path, *, redact_enabled: bool = True, strict: bool = True) -> SessionLog:
         if not path.is_file():
             raise ConfigError(f"session not found: {path}")
-        return cls(path, redact_enabled=redact_enabled)
+        return cls(path, redact_enabled=redact_enabled, strict=strict)
 
     @classmethod
-    def latest(cls, sessions_dir: Path, *, redact_enabled: bool = True) -> SessionLog | None:
+    def latest(
+        cls, sessions_dir: Path, *, redact_enabled: bool = True, strict: bool = True
+    ) -> SessionLog | None:
         if not sessions_dir.is_dir():
             return None
         paths = sorted(
@@ -211,28 +229,35 @@ class SessionLog:
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )
-        return cls.open(paths[0], redact_enabled=redact_enabled) if paths else None
+        return cls.open(paths[0], redact_enabled=redact_enabled, strict=strict) if paths else None
 
     @classmethod
     def resolve(
-        cls, sessions_dir: Path, identifier: str, *, redact_enabled: bool = True
+        cls,
+        sessions_dir: Path,
+        identifier: str,
+        *,
+        redact_enabled: bool = True,
+        strict: bool = True,
     ) -> SessionLog:
         if identifier == "latest":
-            latest = cls.latest(sessions_dir, redact_enabled=redact_enabled)
+            latest = cls.latest(sessions_dir, redact_enabled=redact_enabled, strict=strict)
             if latest is None:
                 raise ConfigError("no sessions found", hint="run `panda session start`")
             return latest
         candidate = Path(identifier)
         if candidate.suffix == ".jsonl" and candidate.is_file():
-            return cls.open(candidate, redact_enabled=redact_enabled)
+            return cls.open(candidate, redact_enabled=redact_enabled, strict=strict)
         path = sessions_dir / f"{identifier}.jsonl"
         if path.is_file():
-            return cls.open(path, redact_enabled=redact_enabled)
+            return cls.open(path, redact_enabled=redact_enabled, strict=strict)
         raise ConfigError(f"session not found: {identifier}")
 
     # ---- reading ----
     def _read_tail(self) -> tuple[int, str] | None:
         self._tail_type = None
+        self._tail_ts = None
+        self._tail_closed = False
         if not self.path.is_file() or self.path.stat().st_size == 0:
             return None
         with open(self.path, "rb") as handle:
@@ -258,7 +283,9 @@ class SessionLog:
             record = json.loads(lines[-1].decode("utf-8"))
             seq = int(record["seq"])
             digest = str(record["hash"])
-            self._tail_type = str(record["type"])
+            tail_type = str(record["type"])
+            tail_ts = str(record["ts"])
+            data = record.get("data")
         except (UnicodeDecodeError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
             raise SessionIntegrityError(
                 f"cannot read session tail: {self.path}",
@@ -273,6 +300,14 @@ class SessionLog:
                 f"the last session event does not match its hash: {self.path}",
                 hint="the session log was modified; run `panda session verify`",
             )
+        self._tail_type, self._tail_ts = tail_type, tail_ts
+        # A close stays a close when recovery adopted it: the marker that names the
+        # adopted `session.end` is then the tail.
+        self._tail_closed = tail_type == "session.end" or (
+            tail_type == "session.recovered"
+            and isinstance(data, dict)
+            and data.get("adopted_type") == "session.end"
+        )
         return seq, digest
 
     def _refresh_tail(self, *, force: bool = False) -> None:
@@ -356,8 +391,11 @@ class SessionLog:
         self._refresh_tail(force=True)
         if check_anchor:
             self._check_anchor()
-        if self._tail_type == "session.end" and event_type != "session.recovered":
+        if self._tail_closed and not (
+            event_type == "session.recovered" and self._tail_type == "session.end"
+        ):
             # R2-225: a closed session stays closed; appending after it broke verify.
+            # Only recovery may follow an unanchored `session.end`, and only once.
             raise SessionIntegrityError(
                 f"session {self.session_id} is closed; start a new session",
                 hint="run `panda session start`",
@@ -365,6 +403,10 @@ class SessionLog:
         seq = (self._tail[0] + 1) if self._tail else 1
         prev = self._tail[1] if self._tail else None
         ts = utc_now()
+        if self._tail_ts and ts < self._tail_ts:
+            # A clock set back must not date an event before the one it follows:
+            # recovery reads a backdated event as an edit.
+            ts = self._tail_ts
         record: dict[str, Any] = {
             "schema": SESSION_SCHEMA,
             "seq": seq,
@@ -406,7 +448,10 @@ class SessionLog:
         finally:
             os.close(fd)
         self._tail = (seq, digest)
-        self._tail_type = event_type
+        self._tail_type, self._tail_ts = event_type, ts
+        self._tail_closed = event_type == "session.end" or (
+            event_type == "session.recovered" and payload.get("adopted_type") == "session.end"
+        )
         self._size = self.path.stat().st_size
         self._write_anchor(seq, digest)
         return SessionEvent(
@@ -420,7 +465,7 @@ class SessionLog:
             hash=digest,
         )
 
-    def recover(self) -> bool:
+    def recover(self, *, set_aside: bool = False) -> bool:
         """Adopt exactly one event that was written but never anchored.
 
         Only the crash window is recoverable: the chain must be intact, the anchor
@@ -428,6 +473,12 @@ class SessionLog:
         The adopted event stays in the log and is named in a `session.recovered`
         event, so recovery is visible, never silent. Returns False if there was
         nothing to recover.
+
+        An unanchored event that recovery may not adopt (an approval or policy
+        decision, or one dated out of order) is refused. With `set_aside`, it is
+        moved to `<session>.set-aside.jsonl` instead, the log is cut back to its
+        anchored prefix, and `session.recovered` records what was set aside: the
+        verified history is kept and the unverified event is not adopted.
         """
 
         with file_lock(self.lock_path):
@@ -462,12 +513,18 @@ class SessionLog:
                 )
             adopted = events[-1]
             problem = _implausible_crash_event(events[-2], adopted)
+            if problem and set_aside:
+                self._set_aside(adopted, anchor_seq, problem)
+                return True
             if problem:
                 # R2-227: recovery adopts the one event a crash can leave unanchored;
                 # it must not legitimise a backdated or approval event added by hand.
                 raise SessionIntegrityError(
                     f"cannot recover {self.path}: {problem}",
-                    hint="the log was edited, not interrupted; restore a backup",
+                    hint=(
+                        "restore a backup, or run `panda session recover --set-aside` to keep "
+                        "the anchored history and move that event out of the log"
+                    ),
                 )
             self._append_locked(
                 "session.recovered",
@@ -481,6 +538,49 @@ class SessionLog:
                 check_anchor=False,
             )
             return True
+
+    @property
+    def set_aside_path(self) -> Path:
+        return self.path.with_suffix(".set-aside.jsonl")
+
+    def _set_aside(self, event: Any, anchor_seq: int, problem: str) -> None:
+        """Move the unanchored last line out of the log (lock held by the caller)."""
+
+        size = self.path.stat().st_size
+        window = min(size, MAX_TAIL_BYTES + 1)
+        with open(self.path, "rb") as handle:
+            handle.seek(size - window)
+            chunk = handle.read()
+        body = chunk.rstrip(b"\n")
+        cut = body.rfind(b"\n")
+        if cut < 0:
+            raise SessionIntegrityError(f"cannot find the last event of {self.path}")
+        offset = size - window + cut + 1
+        line = chunk[cut + 1 :]
+        flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(self.set_aside_path, flags, 0o600)
+        try:
+            os.write(fd, line if line.endswith(b"\n") else line + b"\n")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        # Only once the event is safe elsewhere is it cut from the log.
+        with open(self.path, "r+b") as handle:
+            handle.truncate(offset)
+            handle.flush()
+            os.fsync(handle.fileno())
+        self._refresh_tail(force=True)
+        self._append_locked(
+            "session.recovered",
+            {
+                "set_aside_seq": event.seq,
+                "set_aside_hash": event.hash,
+                "set_aside_type": event.type,
+                "set_aside_file": self.set_aside_path.name,
+                "reason": problem,
+                "anchor_seq": anchor_seq,
+            },
+        )
 
     def close(self, status: str = "completed", data: dict[str, Any] | None = None) -> SessionEvent:
         if self.is_closed():
@@ -503,6 +603,8 @@ class SessionLog:
         last_hash: str | None = None
         count = 0
         seen_end = False
+        end_mark: tuple[int, str] | None = None
+        recovered_end = False
 
         try:
             handle = open(self.path, encoding="utf-8")  # noqa: SIM115 - closed by `with` below
@@ -589,12 +691,27 @@ class SessionLog:
                     recomputed = event_hash({key: record[key] for key in record if key != "hash"})
                     if recomputed != record["hash"]:
                         errors.append(VerifyIssue("hash", "hash mismatch", line_number))
-                if seen_end:
+                fields = record["data"] if isinstance(record.get("data"), dict) else {}
+                closing_marker = (
+                    seen_end
+                    and not recovered_end
+                    and end_mark is not None
+                    and seq == end_mark[0] + 1
+                    and record.get("type") == "session.recovered"
+                    and fields.get("adopted_type") == "session.end"
+                    and fields.get("adopted_seq") == end_mark[0]
+                    and fields.get("adopted_hash") == end_mark[1]
+                )
+                if closing_marker:
+                    # Recovery adopted an unanchored `session.end` and named it.
+                    recovered_end = True
+                elif seen_end:
                     errors.append(
                         VerifyIssue("event_after_end", "event after session.end", line_number)
                     )
                 if record.get("type") == "session.end":
                     seen_end = True
+                    end_mark = (seq, str(record.get("hash")))
                 expected_prev = str(record.get("hash")) if record.get("hash") else None
                 last_hash = expected_prev
                 expected_seq = seq + 1
@@ -641,7 +758,7 @@ class SessionLog:
             self._refresh_tail()
         except (OSError, SessionIntegrityError):
             return False
-        return self._tail_type == "session.end"
+        return self._tail_closed
 
     def summary(self) -> SessionSummary:
         label = ""

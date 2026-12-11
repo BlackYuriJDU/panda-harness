@@ -257,7 +257,7 @@ lowering completion.
 | `panda session show <id>` | Show events and verification state. |
 | `panda session verify [id]` | Verify one session or all sessions. |
 | `panda session close <id>` | Append a terminal `session.end` event. |
-| `panda session recover <id>` | Adopt one unanchored event after a crash and record `session.recovered`. |
+| `panda session recover <id> [--set-aside]` | Adopt one unanchored event after a crash and record `session.recovered`; `--set-aside` moves an event that may not be adopted out of the log instead. |
 | `panda policy check <action> <resource>` | Evaluate one action. |
 | `panda policy explain <action> <resource>` | Show the matching rules. |
 | `panda policy show` | Print the effective policy. |
@@ -529,8 +529,13 @@ with replacement characters. `write_file` writes exactly the content it is given
 file) and `sha256_after`, and the agent copies `path`, `sha256_before` and
 `sha256_after` into the `tool.result` event. `turn.end` carries `tree_sha256`,
 `tree_files` (and `tree_truncated`): the SHA-256 over the sorted
-`(path, file SHA-256)` of every regular file under `corpus/`. It is stable across
+`(path, file SHA-256)` of the regular files under `corpus/`. It is stable across
 copies of the same corpus and ignores the ledger and anything outside `corpus/`.
+The walk covers at most 20,000 files of up to 64 MiB each, in sorted directory
+order, and skips a file that vanishes while it runs; when any of these leaves a
+file out, `tree_truncated` is true and the digest cannot show that the whole corpus
+is unchanged. If the hash cannot be computed at all, `turn.end` carries
+`tree_error` instead and the turn's outcome is still recorded.
 
 **Process limits.** A command runs in its own process group with stdin closed. The
 timeout, a cancellation of the tool call (Ctrl+C, `--timeout`) and output beyond the
@@ -704,7 +709,7 @@ keeps the task text and the assistant's prose out of the ledger (see §4.1).
 | Event | Written by | Meaning |
 |---|---|---|
 | `session.start` / `session.end` | session | Opens and closes a ledger. |
-| `session.recovered` | `panda session recover` | One unanchored event was adopted. |
+| `session.recovered` | `panda session recover` | One unanchored event was adopted, or set aside with `--set-aside`. |
 | `turn.start` / `turn.end` | agent | A turn; `turn.end` carries `status`, usage and `tree_sha256`. |
 | `message.user` / `message.assistant` | agent | The user message and each model step. |
 | `harness.note` | agent | A fixed note the harness sent the model (`kind`: `last_step`, `summary`). |
@@ -731,7 +736,16 @@ checking the whole hash chain, and records a `session.recovered` event
 (`adopted_seq`, `adopted_hash`, `adopted_type`, `adopted_ts`, `anchor_seq`) so the
 adopted event stays visible. It does nothing on a healthy session (exit `0`) and
 refuses with exit `4` when more than one event is unanchored, the log is shorter
-than the anchor, or the chain is not intact.
+than the anchor, or the chain is not intact. It never adopts an unanchored
+`approval.request`, `approval.decision` or `policy.decision`, or an event dated
+before the one it follows or in the future (writers never date an event before its
+predecessor, even when the clock moves back). For those, `panda session recover <id>
+--set-aside` keeps the anchored history: it moves the event to
+`<id>.set-aside.jsonl`, cuts the log back to its anchor and records
+`session.recovered` with `set_aside_seq`, `set_aside_hash`, `set_aside_type`,
+`set_aside_file`, `reason` and `anchor_seq`. When the adopted event is
+`session.end`, the session stays closed: `verify` accepts exactly that one marker
+after it, and nothing else may be appended.
 
 **Limit of the guarantee.** The chain and the anchor detect edits that are not
 coordinated. Someone who can write both the log and the anchor can rebuild the whole

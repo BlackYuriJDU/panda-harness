@@ -1104,11 +1104,13 @@ class Agent:
         if self._ledger_failed:
             status = "unverified"
         # A headless agent has no workspace, so it has no corpus to hash.
-        tree = (
-            await asyncio.to_thread(tree_hash, self.workspace.root, self._tree_cache)
-            if self.workspace is not None
-            else None
-        )
+        tree = None
+        tree_error = None
+        if self.workspace is not None:
+            try:
+                tree = await asyncio.to_thread(tree_hash, self.workspace.root, self._tree_cache)
+            except Exception as exc:  # noqa: BLE001 - the turn's outcome is still recorded
+                tree_error = f"{type(exc).__name__}: {exc}"
         self._log(
             "turn.end",
             {
@@ -1124,6 +1126,7 @@ class Agent:
                     else {}
                 ),
                 **({"tree_truncated": True} if tree is not None and tree.truncated else {}),
+                **({"tree_error": tree_error} if tree_error else {}),
                 **({"finish_reason": finish_reason} if finish_reason else {}),
             },
         )

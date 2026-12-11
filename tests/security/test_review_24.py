@@ -317,3 +317,142 @@ def test_grant_and_revoke_take_the_store_lock(workspace, tmp_path) -> None:
     worker.join(5)
     assert done.is_set() and is_trusted(workspace.root, workspace.policy_path)
     assert revoke(workspace.root) and not is_trusted(workspace.root, workspace.policy_path)
+
+
+# ---- session ledger -------------------------------------------------------------
+
+
+def _crash_during(session, event_type, payload, monkeypatch):
+    """Append one event whose anchor update never happens (a crash after fsync)."""
+
+    from panda_core.session import SessionLog
+
+    real = SessionLog._write_anchor
+
+    def boom(self, seq, digest):
+        raise OSError("simulated crash after fsync")
+
+    monkeypatch.setattr(SessionLog, "_write_anchor", boom)
+    with pytest.raises(OSError):
+        if event_type == "session.end":
+            session.close()
+        else:
+            session.append(event_type, payload)
+    monkeypatch.setattr(SessionLog, "_write_anchor", real)
+    return SessionLog.open(session.path)
+
+
+def test_a_recovered_session_end_stays_closed_and_valid(tmp_path, monkeypatch) -> None:
+    from panda_core.errors import SessionIntegrityError
+    from panda_core.session import SessionLog
+
+    session = SessionLog.create(tmp_path / "s", label="t")
+    reopened = _crash_during(session, "session.end", {}, monkeypatch)
+    assert reopened.recover() is True
+    log = SessionLog.open(session.path)
+    assert log.verify().ok and log.is_closed()
+    assert log.recover() is False  # nothing left to recover
+    with pytest.raises(SessionIntegrityError):
+        log.append("note", {"late": True})
+    with pytest.raises(SessionIntegrityError):
+        log.append("session.recovered", {"adopted_type": "session.end"})
+
+
+def test_an_interrupted_audit_event_can_be_set_aside(tmp_path, monkeypatch) -> None:
+    import json
+
+    from panda_core.errors import SessionIntegrityError
+    from panda_core.session import SessionLog
+
+    session = SessionLog.create(tmp_path / "s", label="t")
+    session.append("note", {"i": 1})
+    reopened = _crash_during(session, "policy.decision", {"action": "shell"}, monkeypatch)
+    with pytest.raises(SessionIntegrityError, match="never adopted"):
+        reopened.recover()
+    assert reopened.recover(set_aside=True) is True
+    log = SessionLog.open(session.path)
+    assert log.verify().ok and not log.is_closed()
+    events = list(log.events())
+    assert [e.type for e in events] == ["session.start", "note", "session.recovered"]
+    assert events[-1].data["set_aside_type"] == "policy.decision"
+    kept = log.set_aside_path.read_text(encoding="utf-8").splitlines()
+    assert json.loads(kept[-1])["type"] == "policy.decision"
+    log.append("note", {"i": 2})
+    assert SessionLog.open(session.path).verify().ok
+
+
+def test_a_backward_clock_does_not_backdate_the_next_event(tmp_path, monkeypatch) -> None:
+    import panda_core.session as session_module
+    from panda_core.session import SessionLog
+
+    session = SessionLog.create(tmp_path / "s", label="t")
+    first = session.append("note", {"i": 1})
+    monkeypatch.setattr(session_module, "utc_now", lambda: "2000-01-01T00:00:00.000Z")
+    second = session.append("note", {"i": 2})
+    assert second.ts == first.ts
+
+
+def test_session_verify_reports_a_damaged_tail_with_the_others(workspace) -> None:
+    import json
+
+    from typer.testing import CliRunner
+
+    from panda_cli.main import app
+    from panda_core.session import SessionLog
+
+    good = SessionLog.create(workspace.sessions_dir, label="good")
+    bad = SessionLog.create(workspace.sessions_dir, label="bad")
+    bad.append("note", {"text": "x"})
+    lines = bad.path.read_text(encoding="utf-8").splitlines()
+    record = json.loads(lines[-1])
+    record["data"]["text"] = "y"  # body changed, old hash kept
+    lines[-1] = json.dumps(record, separators=(",", ":"))
+    bad.path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    command = ["session", "verify", "--root", str(workspace.root), "--json"]
+    result = CliRunner().invoke(app, command)
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.stdout)
+    by_id = {item["session_id"]: item["ok"] for item in payload["sessions"]}
+    assert by_id == {good.session_id: True, bad.session_id: False}
+
+
+# ---- corpus hash ----------------------------------------------------------------
+
+
+def test_a_file_that_vanishes_marks_the_corpus_hash_incomplete(tmp_path, monkeypatch) -> None:
+    import panda_core.treehash as treehash
+
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "a.txt").write_text("a", encoding="utf-8")
+    (corpus / "b.txt").write_text("b", encoding="utf-8")
+    real = treehash.file_sha256
+
+    def gone(path):
+        if path.name == "b.txt":
+            raise FileNotFoundError(path)
+        return real(path)
+
+    monkeypatch.setattr(treehash, "file_sha256", gone)
+    result = treehash.tree_hash(tmp_path)
+    assert result.truncated and result.files == 1
+
+
+def test_the_corpus_hash_cache_drops_removed_files_and_stays_empty_untrusted(
+    tmp_path, monkeypatch
+) -> None:
+    import panda_core.treehash as treehash
+
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "a.txt").write_text("a", encoding="utf-8")
+    cache: dict = {}
+    treehash.tree_hash(tmp_path, cache)
+    assert len(cache) == (1 if treehash._CACHE_TRUSTED else 0)
+    (corpus / "a.txt").unlink()
+    treehash.tree_hash(tmp_path, cache)
+    assert cache == {}
+    monkeypatch.setattr(treehash, "_CACHE_TRUSTED", False)
+    (corpus / "c.txt").write_text("c", encoding="utf-8")
+    treehash.tree_hash(tmp_path, cache)
+    assert cache == {}
