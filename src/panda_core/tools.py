@@ -456,7 +456,19 @@ def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
         os.fsync(handle.fileno())
 
 
-def _iter_files(root: Path, pattern: str, limit: int) -> list[Path]:
+def _iter_files(
+    root: Path,
+    pattern: str,
+    limit: int,
+    accept: Callable[[Path], bool] | None = None,
+    refused: list[Path] | None = None,
+) -> list[Path]:
+    """Matching paths inside the workspace, at most `limit` of them.
+
+    With `accept`, a refused candidate is recorded in `refused` and does not take
+    one of the `limit` slots, so denied files cannot crowd out readable ones.
+    """
+
     if Path(pattern).is_absolute() or ".." in Path(pattern).parts:
         raise ToolInputError("pattern must be relative and stay inside the workspace")
     found: list[Path] = []
@@ -466,6 +478,10 @@ def _iter_files(root: Path, pattern: str, limit: int) -> list[Path]:
         except (OSError, ValueError):
             continue
         if any(part in IGNORED_DIRS for part in relative.parts):
+            continue
+        if accept is not None and not accept(candidate):
+            if refused is not None:
+                refused.append(candidate)
             continue
         found.append(candidate)
         if len(found) >= limit:
@@ -814,14 +830,18 @@ class ToolRegistry:
         )
         if blocked:
             return blocked
-        found = _iter_files(self.ctx.workspace.root, pattern, limit)
-        entries: list[str] = []
-        omitted = 0
         root = self.ctx.workspace.root
+        refused: list[Path] = []
+        found = _iter_files(
+            root,
+            pattern,
+            limit,
+            accept=lambda candidate: _readable_by_policy(self.ctx, root, candidate),
+            refused=refused,
+        )
+        entries: list[str] = []
+        omitted = len(refused)
         for candidate in found:
-            if not _readable_by_policy(self.ctx, root, candidate):
-                omitted += 1
-                continue
             relative = candidate.relative_to(root.resolve()).as_posix()
             entries.append(relative + ("/" if candidate.is_dir() else ""))
         return _ok(
@@ -965,7 +985,9 @@ class ToolRegistry:
         )
         if blocked:
             return blocked
-        validator_hash = validator_sha256(workspace.root, workspace.validator_path)
+        validator_hash = await asyncio.to_thread(
+            validator_sha256, workspace.root, workspace.validator_path
+        )
         report = await asyncio.to_thread(
             lambda: Validator(
                 workspace.root,
@@ -989,6 +1011,11 @@ class ToolRegistry:
         workspace = self.ctx.workspace
         if not workspace.config.auto_validate or not workspace.validator_path.is_file():
             return None
+        # Automatic validation obeys the same policy as the validate tool: a
+        # workspace that denies `validate` never runs the validator after a write.
+        decision = self.ctx.policy.decide("validate", workspace.config.validator)
+        if decision.effect != "allow":
+            return {"skipped": True, "reason": f"validate is {decision.effect} by policy"}
         report = await asyncio.to_thread(
             lambda: Validator(
                 workspace.root,
