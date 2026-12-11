@@ -8,7 +8,6 @@ renders events, and answers approvals; enforcement stays below it.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import os
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -16,7 +15,7 @@ from typing import Any
 
 from panda_core.agent import Agent, AgentEvent, TurnResult
 from panda_core.config import split_model
-from panda_core.errors import ConfigError, PandaError
+from panda_core.errors import ConfigError
 from panda_core.model_catalog import CAPTURED_AT, snapshot_models
 from panda_core.policy import engine_for, load_policy_or_default
 from panda_core.provider import (
@@ -296,10 +295,10 @@ class ChatRuntime:
         before the runtime builds its engine, so the enforced state is what counts.
         """
 
-        if session.is_closed() or _start_policy_state(session) == self.policy_state:
+        if session.is_closed() or _latest_policy_state(session) == self.policy_state:
             return
-        with contextlib.suppress(PandaError, OSError):
-            session.append("policy.state", {"workspace_policy": self.policy_state})
+        # Not best effort: turns must not be recorded under a stale policy state.
+        session.append("policy.state", {"workspace_policy": self.policy_state})
 
     def close(self, status: str | None = None) -> None:
         """End the session; by default with the last turn's real status (R2-312).
@@ -339,15 +338,21 @@ def _policy_state(policy: Any, from_file: bool, engine: Any) -> dict[str, Any]:
     return {"source": "file", "trusted": trusted, "ignored_allow_rules": ignored}
 
 
-def _start_policy_state(session: Any) -> Any:
+def _latest_policy_state(session: Any) -> Any:
+    """The policy state the ledger last recorded: a `policy.state`, else its start."""
+
+    state = None
     try:
-        first = next(iter(session.events()), None)
-    except Exception:  # noqa: BLE001 - an unreadable start just means "not recorded"
+        for event in session.events():
+            data = event.data if isinstance(event.data, dict) else {}
+            if event.type == "session.start":
+                metadata = data.get("metadata")
+                state = metadata.get("workspace_policy") if isinstance(metadata, dict) else None
+            elif event.type == "policy.state":
+                state = data.get("workspace_policy")
+    except Exception:  # noqa: BLE001 - an unreadable ledger records nothing usable
         return None
-    if first is None or first.type != "session.start":
-        return None
-    metadata = first.data.get("metadata") if isinstance(first.data, dict) else None
-    return metadata.get("workspace_policy") if isinstance(metadata, dict) else None
+    return state
 
 
 def policy_notice(state: dict[str, Any]) -> str | None:

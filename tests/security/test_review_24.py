@@ -874,3 +874,53 @@ def test_a_file_listed_but_gone_before_the_check_marks_the_hash_incomplete(
     )
     result = treehash.tree_hash(tmp_path)
     assert result.truncated and result.files == 1
+
+
+# ---- third review ----------------------------------------------------------------
+
+
+def test_a_cut_archive_line_is_repaired_before_the_event_is_archived(
+    tmp_path, monkeypatch
+) -> None:
+    import json
+
+    from panda_core.session import SessionLog
+
+    session, reopened = _set_aside_session(tmp_path, monkeypatch)
+    reopened.set_aside_path.parent.mkdir(parents=True, exist_ok=True)
+    reopened.set_aside_path.write_bytes(b'{"seq":')  # a crash cut the first try short
+    assert reopened.recover(set_aside=True) is True
+    lines = reopened.set_aside_path.read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["type"] for line in lines] == ["policy.decision"]
+    assert SessionLog.open(session.path).verify().ok
+
+
+def test_the_runtime_records_a_return_to_the_starting_policy_state(workspace) -> None:
+    from panda_cli.runtime import ChatRuntime
+    from panda_core.session import SessionLog
+
+    first = ChatRuntime(workspace, label="t")
+    state = first.policy_state
+    log = first.session
+    log.append("policy.state", {"workspace_policy": {**state, "trusted": "changed"}})
+    second = ChatRuntime(workspace, session=SessionLog.open(log.path), label="t")
+    try:
+        recorded = [e.data["workspace_policy"] for e in log.events() if e.type == "policy.state"]
+        assert recorded[-1] == state
+    finally:
+        second.close()
+
+
+@pytest.mark.skipif(__import__("sys").platform == "win32", reason="symlinks")
+def test_a_linked_lock_folder_is_refused(workspace, tmp_path) -> None:
+    from panda_core.tools import ToolContext, ToolRegistry
+
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (workspace.config_dir / "locks").symlink_to(outside, target_is_directory=True)
+    ctx = ToolContext(workspace=workspace, policy=engine_for(workspace, default_policy(),
+                                                             from_file=False))
+    registry = ToolRegistry(ctx)
+    with pytest.raises(Exception, match="symbolic link"):
+        registry._registry_lock("numbers")
+    assert list(outside.iterdir()) == []

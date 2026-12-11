@@ -566,7 +566,7 @@ class SessionLog:
         return self.path.parent / SET_ASIDE_DIR / f"{self.session_id}.jsonl"
 
     def _last_set_aside(self) -> dict[str, Any] | None:
-        """The last event moved to this session's set-aside archive, if any."""
+        """The last complete event in this session's set-aside archive, if any."""
 
         path = self.set_aside_path
         if not path.is_file():
@@ -574,7 +574,10 @@ class SessionLog:
         size = path.stat().st_size
         with open(path, "rb") as handle:
             handle.seek(max(0, size - MAX_TAIL_BYTES))
-            lines = [line for line in handle.read().splitlines() if line.strip()]
+            chunk = handle.read()
+        # A line without its newline is a write a crash cut short: not an event.
+        complete = chunk[: chunk.rfind(b"\n") + 1]
+        lines = [line for line in complete.splitlines() if line.strip()]
         try:
             record = json.loads(lines[-1].decode("utf-8")) if lines else None
         except (UnicodeDecodeError, ValueError):
@@ -613,16 +616,17 @@ class SessionLog:
         self._mark_set_aside(event.seq, event.hash, event.type, anchor_seq, problem)
 
     def _archive(self, line: bytes) -> None:
-        ensure_dir(self.set_aside_path.parent)
-        flags = (
-            os.O_APPEND
-            | os.O_CREAT
-            | os.O_WRONLY
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_BINARY", 0)
-        )
+        folder = self.set_aside_path.parent
+        created = not folder.exists()
+        ensure_dir(folder)
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
         fd = os.open(self.set_aside_path, flags, 0o600)
-        start = os.fstat(fd).st_size
+        start = _complete_length(fd)
+        if start != os.fstat(fd).st_size:
+            # An earlier archive write was cut short: drop the fragment, keep the
+            # complete records, while the event is still in the log.
+            os.ftruncate(fd, start)
+        os.lseek(fd, start, os.SEEK_SET)
         try:
             written = 0
             while written < len(line):  # os.write may be short
@@ -642,6 +646,10 @@ class SessionLog:
             raise
         finally:
             os.close(fd)
+        # The archive's name must survive a power cut too, before the log is cut.
+        _fsync_dir(folder)
+        if created:
+            _fsync_dir(folder.parent)
 
     def _mark_set_aside(
         self, seq: int, digest: str, event_type: str, anchor_seq: int, reason: str
@@ -887,6 +895,38 @@ def list_sessions(sessions_dir: Path, *, redact_enabled: bool = True) -> list[Se
 
 
 _NEVER_ADOPTED = frozenset({"approval.request", "approval.decision", "policy.decision"})
+
+
+def _complete_length(fd: int) -> int:
+    """Length of a file up to and including its last newline."""
+
+    size = os.fstat(fd).st_size
+    window = TAIL_WINDOW
+    while True:
+        start = max(0, size - window)
+        os.lseek(fd, start, os.SEEK_SET)
+        chunk = os.read(fd, size - start)
+        cut = chunk.rfind(b"\n")
+        if cut >= 0:
+            return start + cut + 1
+        if start == 0:
+            return 0
+        window *= 4
+
+
+def _fsync_dir(path: Path) -> None:
+    """Make new entries in a directory durable (a no-op where it is unsupported)."""
+
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def _implausible_crash_event(previous: Any, adopted: Any) -> str | None:

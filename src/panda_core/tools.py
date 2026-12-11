@@ -1966,14 +1966,19 @@ class ToolRegistry:
             return blocked
         # One writer at a time: the duplicate check, the size check and the append
         # must see the same file, or two adds can pass both and overshoot.
-        with file_lock(self._registry_lock("evidence")):
-            existing = _read_jsonl(path) if path.is_file() else []
-            if any(
-                _record_id(item, ("evidence_id", "id", "evidenceId")) == evidence_id
-                for item in existing
-            ):
-                raise ToolInputError(f"evidence already exists: {evidence_id}")
-            _append_jsonl(path, record)
+        # The whole locked step runs in a thread: waiting on the lock must not
+        # stall the event loop.
+        def add() -> None:
+            with file_lock(self._registry_lock("evidence")):
+                existing = _read_jsonl(path) if path.is_file() else []
+                if any(
+                    _record_id(item, ("evidence_id", "id", "evidenceId")) == evidence_id
+                    for item in existing
+                ):
+                    raise ToolInputError(f"evidence already exists: {evidence_id}")
+                _append_jsonl(path, record)
+
+        await asyncio.to_thread(add)
         written = [
             item
             for item in _read_jsonl(path)
@@ -2109,14 +2114,26 @@ class ToolRegistry:
         )
         if blocked:
             return blocked
-        with file_lock(self._registry_lock("numbers")):
-            self._number_write(path, record, number_id)
+        def add() -> None:
+            with file_lock(self._registry_lock("numbers")):
+                self._number_write(path, record, number_id)
+
+        await asyncio.to_thread(add)
         return await self._number_added(path, relative, record, number_id)
 
     def _registry_lock(self, name: str) -> Path:
-        """A lock outside corpus/, so it is not part of the corpus hash."""
+        """A lock outside corpus/, so it is not part of the corpus hash.
 
-        return self.ctx.workspace.config_dir / "locks" / f"{name}.lock"
+        Every directory on the way must be a real one inside the workspace: a
+        linked `.panda/locks` would put the lock file somewhere else.
+        """
+
+        root = self.ctx.workspace.root
+        folder = self.ctx.workspace.config_dir / "locks"
+        ensure_plain_path(root, folder.parent)
+        folder.mkdir(exist_ok=True)
+        ensure_plain_path(root, folder)
+        return folder / f"{name}.lock"
 
     def _number_write(self, path: Path, record: dict[str, Any], number_id: str) -> None:
         existing = _numbers_records(path) if path.is_file() else []
