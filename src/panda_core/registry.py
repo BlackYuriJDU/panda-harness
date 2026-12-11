@@ -180,6 +180,10 @@ def parse_index(text: str, *, source: Path | None = None) -> list[Study]:
     return studies
 
 
+# Refused explicitly rather than parsed as a truncated prefix.
+MAX_INDEX_BYTES = 2_000_000
+
+
 def load_registry(root: Path) -> list[Study]:
     path = root / "corpus/studies/INDEX.md"
     if not path.is_file():
@@ -190,7 +194,12 @@ def load_registry(root: Path) -> list[Study]:
     try:
         # The index is named by the workspace: a symlink or a non-regular file
         # is refused, like every other workspace-named file.
-        text = read_workspace_file(root, path)
+        if path.stat().st_size > MAX_INDEX_BYTES:
+            raise ConfigError(
+                f"study registry is larger than {MAX_INDEX_BYTES} bytes: {path}",
+                hint="split the registry or trim it; a truncated index would hide studies",
+            )
+        text = read_workspace_file(root, path, max_bytes=MAX_INDEX_BYTES + 1)
     except OSError as exc:
         raise ConfigError(f"cannot read study registry: {path}") from exc
     return parse_index(text, source=path)
