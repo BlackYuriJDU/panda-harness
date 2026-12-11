@@ -72,3 +72,67 @@ def test_git_option_values_are_not_read_paths() -> None:
     verdict = classify_shell(["git", "log", "--grep", ".npmrc"])
     assert verdict is not None
     assert ".npmrc" not in verdict.read_paths
+
+
+# ---- second review round ------------------------------------------------------------
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["git", "log", "--pretty", "--output=/tmp/review-output"],
+        ["git", "log", "-p", "--pretty", ".npmrc"],
+    ],
+)
+def test_bare_pretty_does_not_hide_the_next_argument(argv) -> None:
+    from panda_core.policy import default_policy
+
+    decision = PolicyEngine(default_policy()).decide_shell(argv)
+    assert decision.effect in {"deny", "hard_deny"}
+
+
+def test_grep_value_is_still_not_a_path() -> None:
+    from panda_core.policy import default_policy
+
+    decision = PolicyEngine(default_policy()).decide_shell(["git", "log", "--grep", ".npmrc"])
+    assert decision.effect == "allow"
+
+
+def test_an_oversized_study_index_is_refused(workspace) -> None:
+    index = workspace.root / "corpus" / "studies" / "INDEX.md"
+    index.write_text(index.read_text(encoding="utf-8") + "x" * 2_100_000, encoding="utf-8")
+    with pytest.raises(ConfigError, match="larger than"):
+        load_registry(workspace.root)
+
+
+def test_denied_files_do_not_take_listing_slots(workspace) -> None:
+    from test_w1 import call, make_registry
+
+    folder = workspace.root / "corpus" / "keys"
+    folder.mkdir()
+    for name in ("a.key", "b.key"):
+        (folder / name).write_text("secret\n", encoding="utf-8")
+    (folder / "c.md").write_text("ok\n", encoding="utf-8")
+    registry, _ = make_registry(workspace)
+    result = call(registry, "list_files", pattern="corpus/keys/*", limit=1)
+    assert result.data["entries"] == ["corpus/keys/c.md"]
+    assert result.data["omitted_by_policy"] == 2
+
+
+def test_auto_validate_obeys_a_validate_deny(workspace) -> None:
+    import asyncio
+
+    from test_w1 import make_registry
+
+    raw = json.loads(workspace.policy_path.read_text(encoding="utf-8"))
+    raw["rules"].append(
+        {
+            "id": "no-validate",
+            "actions": ["validate"],
+            "resources": ["*"],
+            "effect": "deny",
+            "risk": "medium",
+        }
+    )
+    workspace.policy_path.write_text(json.dumps(raw), encoding="utf-8")
+    registry, _ = make_registry(workspace)
+    report = asyncio.run(registry._auto_validate())
+    assert report is not None and report.get("skipped") is True
