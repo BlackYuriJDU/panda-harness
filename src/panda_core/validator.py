@@ -115,7 +115,11 @@ def validator_sha256(root: Path, script: Path) -> str | None:
     """SHA-256 of the validator the ledger should name, or None if unreadable."""
 
     try:
-        return hashlib.sha256(ensure_plain_path(root, script).read_bytes()).hexdigest()
+        path = ensure_plain_path(root, script)
+        # A FIFO or device would block the event loop on open; hash files only.
+        if not path.is_file():
+            return None
+        return hashlib.sha256(path.read_bytes()).hexdigest()
     except (OSError, ConfigError):
         return None
 

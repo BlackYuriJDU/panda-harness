@@ -357,6 +357,10 @@ def policy_floor() -> tuple[PolicyRule, ...]:
     return (*built_in, _CONTROL_PLANE_RULE)
 
 
+# Larger than any real policy; refused explicitly rather than parsed as a prefix.
+MAX_POLICY_BYTES = 1_000_000
+
+
 def load_policy(path: Path) -> Policy:
     if not path.is_file():
         raise ConfigError(
@@ -364,7 +368,18 @@ def load_policy(path: Path) -> Policy:
             hint="run `panda init` to generate the default policy",
         )
     try:
-        raw = json.loads(read_workspace_file(path.parent.parent, path))
+        size = path.stat().st_size
+    except OSError as exc:
+        raise ConfigError(f"cannot read policy: {path}") from exc
+    if size > MAX_POLICY_BYTES:
+        raise ConfigError(
+            f"policy file is larger than {MAX_POLICY_BYTES} bytes: {path}",
+            hint="a policy is a short list of rules; trim the file",
+        )
+    try:
+        raw = json.loads(
+            read_workspace_file(path.parent.parent, path, max_bytes=MAX_POLICY_BYTES + 1)
+        )
     except json.JSONDecodeError as exc:
         raise ConfigError(f"invalid policy JSON in {path}: {exc.msg}") from exc
     try:
@@ -529,9 +544,16 @@ class PolicyEngine:
 
     def matching_rules(self, action: str, resource: str) -> list[PolicyRule]:
         matched: list[PolicyRule] = []
-        for rule in (*_BASELINE_RULES, *self.policy.rules, *self._floor):
-            # Identical rules (the built-in policy already contains the floor)
-            # are listed once; a weaker rule with the same id is kept and loses.
+        # The policy's own rules keep their order and repeats, because the last
+        # match wins. Only the injected baseline and floor copies are skipped when
+        # an identical rule is already listed (the built-in policy contains them).
+        for rule in _BASELINE_RULES:
+            if rule.matches(action, resource) and rule not in matched:
+                matched.append(rule)
+        for rule in self.policy.rules:
+            if rule.matches(action, resource):
+                matched.append(rule)
+        for rule in self._floor:
             if rule.matches(action, resource) and rule not in matched:
                 matched.append(rule)
         return matched

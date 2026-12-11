@@ -66,12 +66,33 @@ _SECRET_VALUE_RES = (
     re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b"),
     re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b"),
     re.compile(r"\bgh[ousr]_[A-Za-z0-9]{20,}\b"),
-    re.compile(
-        r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----.*?"
-        r"-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
-        re.DOTALL,
-    ),
 )
+
+# Private keys are redacted by a linear scan, not a lazy DOTALL regex: with many
+# unterminated BEGIN markers that regex rescans to the end of the text for each
+# one, which grows quadratically with the input.
+_PEM_BEGIN = re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")
+_PEM_END = re.compile(r"-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")
+
+
+def _redact_private_keys(text: str) -> str:
+    """Replace each key block; an unterminated key hides the rest of the text."""
+
+    parts: list[str] = []
+    position = 0
+    while True:
+        begin = _PEM_BEGIN.search(text, position)
+        if begin is None:
+            parts.append(text[position:])
+            break
+        parts.append(text[position : begin.start()])
+        parts.append(REDACTED)
+        end = _PEM_END.search(text, begin.end())
+        if end is None:
+            # No END marker: everything after BEGIN may be key material.
+            break
+        position = end.end()
+    return "".join(parts)
 
 
 def _is_secret_key(key: str) -> bool:
@@ -89,7 +110,7 @@ def _redact_assignment(match: re.Match[str]) -> str:
 
 
 def redact_text(value: str) -> str:
-    text = value
+    text = _redact_private_keys(value)
     for secret in sorted(_registered, key=len, reverse=True):
         text = text.replace(secret, REDACTED)
     for pattern in _SECRET_VALUE_RES:
