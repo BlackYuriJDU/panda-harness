@@ -142,6 +142,17 @@ gateway (the PLE competition). Every change is opt-in; defaults are unchanged.
   override a generated deny, and passes a scrubbed environment.
 - The CONTRACT is checked against the code by `tests/test_contract.py`, and
   `--private` also stores the assistant's prose as a hash.
+- The release workflow writes only in a publish job that runs after tests, for
+  `v*` tags and as a draft; CI adds a `pip-audit` job and Dependabot watches
+  actions and pip.
+- Opening a corpus no longer runs git: the workspace reads `.git` state from
+  files, and the git commands that run unattended are rebuilt by
+  `panda_core.gitsafe` so repository hooks, filters, external diff and
+  textconv drivers cannot run.
+- `--auto` sends every shell command to a person until shell effects are
+  classified; edits inside write scopes are still approved.
+- Child output that is not UTF-8 is decoded in the Windows code page.
+- CI runs the full test matrix on every branch push.
 
 ### Added
 
