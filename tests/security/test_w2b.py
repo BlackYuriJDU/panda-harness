@@ -7,6 +7,7 @@ providers are fixtures, never the network.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
@@ -122,9 +123,12 @@ def test_cancelling_the_tool_call_stops_the_command(workspace) -> None:
         )
         # active wait: poll until the process is actually running before cancelling
         deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            if running("31.7104"):
-                break
+        while not running("31.7104"):
+            if time.monotonic() >= deadline:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+                pytest.fail("the command never started, so cancellation was not tested")
             await asyncio.sleep(0.05)
         started = time.monotonic()
         task.cancel()

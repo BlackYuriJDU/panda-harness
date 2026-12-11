@@ -798,7 +798,14 @@ class Agent:
         if meta_box[0]:
             assistant["provider_meta"] = meta_box[0]
         self.messages.append(assistant)
-        self.usage_total = _usage_sum(self.usage_total, usage_box[0])
+        summary_usage = usage_box[0]
+        # The summary is the latest response: its size is the context now in use.
+        if summary_usage.total_tokens or summary_usage.prompt_tokens:
+            self.last_usage = summary_usage
+            self.last_context_tokens = summary_usage.prompt_tokens
+        else:
+            self.last_context_tokens = self.estimate_context_tokens()
+        self.usage_total = _usage_sum(self.usage_total, summary_usage)
         self._log(
             "message.assistant",
             {
@@ -814,6 +821,22 @@ class Agent:
             },
         )
         return text, usage_box[0]
+
+    def _report_budget(self) -> None:
+        self._log(
+            "budget.exceeded",
+            {
+                "max_tokens": self.max_tokens,
+                "max_cost_usd": self.max_cost_usd,
+                "usage": self.usage_total.to_dict(),
+            },
+        )
+        self._emit(
+            "budget_exceeded",
+            max_tokens=self.max_tokens,
+            max_cost_usd=self.max_cost_usd,
+            usage=self.usage_total.to_dict(),
+        )
 
     def _harness_note(self, turn: int, kind: str, content: str) -> None:
         """A fixed English note from the harness, sent as a user message (R2-414)."""
@@ -884,7 +907,7 @@ class Agent:
                 steps += 1
                 # R2-414: the model is told before its last step, and a turn that runs
                 # out of steps gets one more reply with no tools (below) to summarize.
-                if self.max_steps >= 2 and steps == self.max_steps:
+                if steps == self.max_steps:
                     self._harness_note(turn, "last_step", LAST_STEP_NOTE)
                 if self.hooks.before_model is not None:
                     self._append_hook_message(
@@ -957,20 +980,7 @@ class Agent:
                 self.usage_total = _usage_sum(self.usage_total, step_usage)
                 if self._budget_exceeded():
                     status = "budget_exceeded"
-                    self._log(
-                        "budget.exceeded",
-                        {
-                            "max_tokens": self.max_tokens,
-                            "max_cost_usd": self.max_cost_usd,
-                            "usage": self.usage_total.to_dict(),
-                        },
-                    )
-                    self._emit(
-                        "budget_exceeded",
-                        max_tokens=self.max_tokens,
-                        max_cost_usd=self.max_cost_usd,
-                        usage=self.usage_total.to_dict(),
-                    )
+                    self._report_budget()
                     break
                 if not calls:
                     if (
@@ -1076,6 +1086,10 @@ class Agent:
                 usage = _usage_sum(usage, summary_usage)
                 if summary:
                     texts.append(summary)
+                # The summary is one more request: it is accounted like a step.
+                if self._budget_exceeded():
+                    status = "budget_exceeded"
+                    self._report_budget()
         except asyncio.CancelledError:
             self._close_dangling_tool_calls("cancelled")
             self._end_turn_quietly(turn, "cancelled", steps, tool_calls)

@@ -233,14 +233,19 @@ class PandaService:
         self, *, track: str | None = None, status: str | None = None
     ) -> list[dict[str, Any]]:
         # Through the registry, like the agent: the read policy on INDEX.md applies
-        # and the call is recorded by the same path (R2-118, MCP-002 parity).
+        # (R2-118, MCP-002 parity). The service records the successful call itself.
         arguments: dict[str, Any] = {}
         if track:
             arguments["track"] = track
         if status:
             arguments["status"] = status
         data = self._call_tool("study_list", arguments)
-        return list(data.get("studies", []))
+        studies = list(data.get("studies", []))
+        self._record(
+            "tool.call",
+            {"tool": "study_list", "track": track, "status": status, "count": len(studies)},
+        )
+        return studies
 
     def study_show(self, study_id: str) -> dict[str, Any]:
         data = self._call_tool("study_show", {"study_id": study_id})

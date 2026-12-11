@@ -178,12 +178,22 @@ gateway (the PLE competition). Every change is opt-in; defaults are unchanged.
 - A stream is complete only on its protocol's own ending, and only listed stop
   reasons are complete; tool-call ids are unique and every call is paired with
   a result on every protocol.
-- `panda run` prints one JSON object and exits `7` for a limit and `5` when an
-  action was blocked. `policy_check` offers only enforced actions; the unused
+- `panda run --json` prints one JSON object, also when the run fails before
+  it starts, and `--dry-run --json` prints the plan as JSON; `panda run` exits
+  `7` for a limit and `5` when an action was blocked. `policy_check` offers only enforced actions; the unused
   `git`, `spend` and `release-build` rule families are gone.
 - MCP tools, `grep` and `list_files` do their file work off the event loop.
 - The Rust spike mirrors the argv classifier and the tool result budgets; its
   policy shadow matches the Python oracle on generated commands.
+- `panda policy trust` trusts only the revision it showed (`policy_changed`
+  otherwise), lists `ask`, reordered and dropped built-in rules too, and
+  serializes the trust store; engines check trust against the text they parsed.
+- In a shell string a newline ends a command, a substitution makes it unknown,
+  and an unknown child keeps the whole command from auto-approval.
+- `panda session recover --set-aside` keeps the anchored history when the
+  unanchored event may not be adopted; a recovered `session.end` stays closed;
+  `session verify` reports a damaged tail instead of stopping.
+- The corpus hash survives files that vanish mid-walk and documents its limits.
 
 ### Added
 

@@ -259,7 +259,7 @@ lowering completion.
 | `panda session close <id>` | Append a terminal `session.end` event. |
 | `panda session recover <id> [--set-aside]` | Adopt one unanchored event after a crash and record `session.recovered`; `--set-aside` moves an event that may not be adopted out of the log instead. |
 | `panda policy check <action> <resource>` | Evaluate one action. |
-| `panda policy explain <action> <resource>` | Show the matching rules. |
+| `panda policy explain <action> <resource>` | Show the matching rules, and the built-in rules an untrusted workspace policy is checked against (`baseline_rules`). |
 | `panda policy show` | Print the effective policy. |
 | `panda policy trust [--show] [--yes] [--revoke]` | List what trusting a workspace policy would loosen (its `allow` and `ask` rules beyond the built-in ones, built-in rules moved out of order, and built-in `deny`/`ask` rules it leaves out); trust exactly the revision shown (typed confirmation, `--yes` for scripts) or withdraw trust. |
 | `panda auth set` | Store a provider key outside the workspace (prompted by default; an exported variable still wins). |
@@ -631,9 +631,10 @@ approval. Writing to any `.git` directory (`.git/*`, `*/.git/*`, Windows spellin
 is a floor `hard_deny`. Opening a workspace runs no git at all: branch and commit
 are read from `.git/HEAD`, and the worktree state is reported as unknown.
 
-**Enforced and planned actions.** Only `read`, `write`, `edit`, `shell` and `validate` are
-consulted by tools. The default policy still declares rules for `delete`, `network`,
-`webfetch`, `websearch`, `release`, `tool`, `question`, `external_read` and
+**Enforced and planned actions.** Only `read`, `write`, `edit`, `shell`, `validate` and
+`tool` are consulted by tools (`tool` by the MCP client broker, before it calls a
+server tool named `mcp__<server>__<tool>`). The default policy still declares rules for
+`delete`, `network`, `webfetch`, `websearch`, `release`, `question`, `external_read` and
 `external_write`; they are **planned**: `panda policy check` answers them with
 `enforced: false`, but nothing enforces them yet, so for example the `release-publish` hard
 deny protects no tool today (publishing commands are decided as shell commands). The

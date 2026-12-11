@@ -79,8 +79,9 @@ def test_init_does_not_create_files_through_a_dangling_symlink(
     outside = tmp_path / "outside" / "planted.json"
     outside.parent.mkdir()
     (root / ".panda" / name).symlink_to(outside)
-    with pytest.raises(ConfigError):
-        initialize_workspace(root)
+    # No validator check first: the call must reach the link guard itself.
+    with pytest.raises(ConfigError, match="symbolic link"):
+        initialize_workspace(root, allow_missing_validator=True)
     assert not outside.exists()
 
 
@@ -116,8 +117,8 @@ def test_init_refuses_a_linked_panda_directory(tmp_path: Path) -> None:
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     (root / ".panda").symlink_to(elsewhere, target_is_directory=True)
-    with pytest.raises(ConfigError):
-        initialize_workspace(root)
+    with pytest.raises(ConfigError, match=r"\.panda is a symbolic link"):
+        initialize_workspace(root, allow_missing_validator=True)
     assert list(elsewhere.iterdir()) == []
 
 
@@ -368,8 +369,20 @@ def test_a_world_readable_credential_store_is_refused(isolated_credentials: Path
         get_api_key("opencode-go")
 
 
-def test_backup_does_not_overwrite_same_second(tmp_path: Path) -> None:
+def test_backup_does_not_overwrite_same_second(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, datetime
+
+    import panda_core.init as init_module
     from panda_core.opencode import _backup
+
+    class _Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):  # both backups get the same second
+            return datetime(2026, 12, 11, 12, 0, 0, tzinfo=UTC)
+
+    monkeypatch.setattr(init_module, "datetime", _Frozen)
 
     source = tmp_path / "opencode.json"
     backups = tmp_path / "backups"
@@ -377,8 +390,11 @@ def test_backup_does_not_overwrite_same_second(tmp_path: Path) -> None:
     one = _backup(source, backups)
     source.write_text("second", encoding="utf-8")
     two = _backup(source, backups)
+    assert one is not None and two is not None
+    assert one.parent == two.parent  # same stamp, so the suffix had to differ
     assert one != two
     assert one.read_text(encoding="utf-8") == "first"
+    assert two.read_text(encoding="utf-8") == "second"
 
 
 # --------------------------------------------------------------------------- config boundary
@@ -469,7 +485,10 @@ def test_python_dash_m_ignores_panda_cli_portion_in_cwd(tmp_path: Path) -> None:
     planted.mkdir()
     (planted / "entry.py").write_text("raise SystemExit('PLANTED')\n", encoding="utf-8")
     (planted / "__main__.py").write_text("raise SystemExit('PLANTED')\n", encoding="utf-8")
-    result = subprocess.run([sys.executable, "-P", "-m", "panda_cli", "version"], cwd=tmp_path,
-                            capture_output=True, text=True)
+    # Plain `-m`, without -P and without PYTHONSAFEPATH: the cwd is on sys.path, so
+    # only Panda's own package initializer keeps the planted portion out.
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONSAFEPATH"}
+    result = subprocess.run([sys.executable, "-m", "panda_cli", "version"], cwd=tmp_path,
+                            capture_output=True, text=True, env=env)
     assert "PLANTED" not in result.stdout + result.stderr
     assert result.returncode == 0

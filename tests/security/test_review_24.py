@@ -456,3 +456,159 @@ def test_the_corpus_hash_cache_drops_removed_files_and_stays_empty_untrusted(
     (corpus / "c.txt").write_text("c", encoding="utf-8")
     treehash.tree_hash(tmp_path, cache)
     assert cache == {}
+
+
+# ---- policy, tools and agent minors ---------------------------------------------
+
+
+def test_an_approved_shell_decision_keeps_its_effect_class() -> None:
+    engine = _engine()
+    asked = engine.decide("shell", "pytest -q")
+    approved = engine.authorize("shell", "pytest -q", approved=True)
+    assert asked.effect == "ask" and approved.effect == "allow"
+    assert approved.effect_class == asked.effect_class == "exec_local"
+
+
+def test_policy_explain_lists_the_built_in_rule_that_decided(workspace) -> None:
+    import json
+
+    from typer.testing import CliRunner
+
+    from panda_cli.main import app
+
+    _policy_file(workspace, [_PYTEST])
+    command = ["policy", "explain", "write", "README.md", "--root", str(workspace.root), "--json"]
+    result = CliRunner().invoke(app, command)
+    payload = json.loads(result.stdout)
+    assert payload["decision"]["rule_id"] == "write-default-deny"
+    assert "write-default-deny" in {rule["id"] for rule in payload["baseline_rules"]}
+
+
+def test_policy_check_answers_the_tool_action(workspace) -> None:
+    from panda_core.tools import ENFORCED_ACTIONS, ENFORCING_TOOLS, ToolContext, ToolRegistry
+
+    assert set(ENFORCING_TOOLS) == set(ENFORCED_ACTIONS)
+    ctx = ToolContext(workspace=workspace, policy=engine_for(workspace, default_policy(),
+                                                             from_file=False))
+    result = asyncio.run(
+        ToolRegistry(ctx).call("policy_check", {"action": "tool", "resource": "mcp__x__y"})
+    )
+    assert result.ok and result.data["enforced_by"]
+
+
+def test_a_bounded_result_stays_within_its_budget_notice_included() -> None:
+    from panda_core.tools import ToolResult, _bounded
+
+    big = ToolResult(ok=True, content="x" * 5000, data={})
+    cut = _bounded(big, 1000)
+    assert len(cut.content) <= 1000 and "characters omitted" in cut.content
+    omitted = int(cut.content.split("[result truncated: ")[1].split(" ")[0])
+    assert cut.content.count("x") == 5000 - omitted
+
+
+def test_a_validation_failure_is_bounded_too(workspace) -> None:
+    from panda_core.tools import ToolContext, ToolRegistry
+
+    ctx = ToolContext(workspace=workspace, policy=engine_for(workspace, default_policy(),
+                                                             from_file=False))
+    ctx.result_limit = 2000
+    args = {"path": "README.md", "max_lines": "9" * 50_000}
+    result = asyncio.run(ToolRegistry(ctx).call("read_file", args))
+    assert not result.ok and len(result.content) <= 2000
+
+
+def test_grep_is_not_complete_when_it_stops_at_the_match_limit(workspace) -> None:
+    from panda_core.tools import ToolContext, ToolRegistry
+
+    (workspace.root / "corpus" / "hits.md").write_text("needle\nneedle\n", encoding="utf-8")
+    ctx = ToolContext(workspace=workspace, policy=engine_for(workspace, default_policy(),
+                                                             from_file=False))
+    args = {"pattern": "needle", "glob": "corpus/*.md", "max_matches": 1}
+    result = asyncio.run(ToolRegistry(ctx).call("grep", args))
+    assert result.ok, result.content
+    assert result.data["truncated"] and result.data["search_complete"] is False
+
+
+def test_a_registry_addition_past_the_read_limit_is_refused(tmp_path, monkeypatch) -> None:
+    import panda_core.tools as tools
+
+    path = tmp_path / "evidence.jsonl"
+    path.write_text("{}\n" * 10, encoding="utf-8")
+    monkeypatch.setattr(tools, "MAX_DATA_BYTES", 40)
+    with pytest.raises(tools.ToolInputError, match="split the registry"):
+        tools._append_jsonl(path, {"evidence_id": "ev_1", "quote": "y" * 50})
+    assert path.read_text(encoding="utf-8") == "{}\n" * 10
+
+
+def test_study_list_through_the_service_is_recorded(workspace) -> None:
+    from panda_core.service import PandaService
+
+    service = PandaService(workspace, autocreate_session=True)
+    service.study_list()
+    assert service.session is not None
+    events = [event for event in service.session.events() if event.type == "tool.call"]
+    assert any(event.data.get("tool") == "study_list" for event in events)
+
+
+def test_the_only_step_gets_the_last_step_note(workspace) -> None:
+    from tests.test_agent import make_agent
+
+    from panda_core.provider import DoneEvent, TextDelta
+
+    agent, _, provider = make_agent(
+        workspace, [[TextDelta("done"), DoneEvent(finish_reason="stop")]], max_steps=1
+    )
+    asyncio.run(agent.run_turn("go"))
+    assert "last step of the turn that can run tools" in provider.calls[0][-1]["content"]
+
+
+def test_the_summary_reply_is_accounted_like_a_step(workspace) -> None:
+    from tests.test_agent import make_agent
+
+    from panda_core.provider import DoneEvent, TextDelta, ToolCall, Usage, UsageEvent
+
+    call = ToolCall(id="c1", name="read_file", arguments='{"path":"README.md"}')
+    step = [UsageEvent(Usage(prompt_tokens=100, completion_tokens=10, total_tokens=110)),
+            DoneEvent(finish_reason="tool_calls", tool_calls=(call,))]
+    summary = [UsageEvent(Usage(prompt_tokens=2000, completion_tokens=50, total_tokens=2050)),
+               TextDelta("summary"), DoneEvent(finish_reason="stop")]
+    agent, _, _ = make_agent(workspace, [step, summary], max_steps=1)
+    agent.max_tokens = 1000
+    result = asyncio.run(agent.run_turn("go"))
+    assert result.status == "budget_exceeded"
+    assert agent.last_usage.prompt_tokens == 2000 and agent.last_context_tokens == 2000
+
+
+# ---- panda run --json -----------------------------------------------------------
+
+
+def test_run_json_prints_an_envelope_when_there_is_no_task(workspace) -> None:
+    import json
+
+    from typer.testing import CliRunner
+
+    from panda_cli.main import app
+
+    result = CliRunner().invoke(app, ["run", "--root", str(workspace.root), "--json"])
+    assert result.exit_code != 0
+    payload = json.loads(result.stdout)
+    assert payload["ok"] is False and payload["error"]["code"] == "usage_error"
+
+
+def test_run_dry_run_json_prints_the_plan_and_records_the_approval_mode(workspace) -> None:
+    import json
+
+    from typer.testing import CliRunner
+
+    from panda_cli.main import app
+    from panda_core.session import SessionLog
+
+    command = ["run", "check", "--root", str(workspace.root), "--json", "--dry-run", "--auto"]
+    result = CliRunner().invoke(app, command)
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["dry_run"] is True and payload["tools"]
+    log = SessionLog.resolve(workspace.sessions_dir, payload["session_id"])
+    start = next(event for event in log.events() if event.type == "session.start")
+    assert start.data["metadata"]["approval_mode"] == "auto"
+    assert start.data["metadata"]["workspace_policy"]["source"] in {"file", "built-in"}

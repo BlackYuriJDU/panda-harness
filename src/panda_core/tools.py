@@ -308,6 +308,8 @@ ENFORCING_TOOLS: dict[str, list[str]] = {
     "edit": ["edit_file"],
     "shell": ["run_shell"],
     "validate": ["validate"],
+    # The MCP client broker checks `tool` before it calls a server tool (mcp__*).
+    "tool": ["mcp__<server>__<tool>"],
 }
 
 _APPROVAL_NEXT_STEP = {
@@ -473,14 +475,20 @@ def _bounded(result: ToolResult, limit: int) -> ToolResult:
     size = len(result.content)
     if size <= limit:
         return result
-    note = (
-        f"\n[result truncated: {size - limit} of {size} characters omitted; "
-        "narrow the request (a smaller range, a tighter pattern or a lower limit)]"
-    )
+
+    def note(omitted: int) -> str:
+        return (
+            f"\n[result truncated: {omitted} of {size} characters omitted; "
+            "narrow the request (a smaller range, a tighter pattern or a lower limit)]"
+        )
+
+    # The notice counts against the budget: the omitted count never has more
+    # digits than `size`, so reserving the longest notice keeps the result in it.
+    keep = max(0, limit - len(note(size)))
     data = {**result.data, "result_truncated": True, "result_chars": size}
     return ToolResult(
         ok=result.ok,
-        content=result.content[:limit] + note,
+        content=result.content[:keep] + note(size - keep),
         data=data,
         blocked=result.blocked,
         images=result.images,
@@ -656,9 +664,21 @@ def _parse_line_range(value: str) -> tuple[int, int]:
     return start, end
 
 
+def _check_registry_size(path: Path, size: int) -> None:
+    """Refuse an addition that would leave a registry the tools cannot read back."""
+
+    if size > MAX_DATA_BYTES:
+        raise ToolInputError(
+            f"adding this record would make {path.name} {size} bytes, more than "
+            f"{MAX_DATA_BYTES}; split the registry before adding more"
+        )
+
+
 def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+    current = path.stat().st_size if path.is_file() else 0
+    _check_registry_size(path, current + len(line.encode("utf-8")))
     with path.open("a", encoding="utf-8", newline="\n") as handle:
         handle.write(line)
         handle.flush()
@@ -782,6 +802,11 @@ class ToolRegistry:
         return [spec.to_dict() for spec in self._specs.values()]
 
     async def call(self, name: str, arguments: dict[str, Any] | str | None) -> ToolResult:
+        # Every result, a validation failure included, stays within the budget: a
+        # schema error can quote a huge argument back.
+        return _bounded(await self._call(name, arguments), self.ctx.max_result_chars())
+
+    async def _call(self, name: str, arguments: dict[str, Any] | str | None) -> ToolResult:
         spec = self._specs.get(name)
         if spec is None:
             return _fail(
@@ -826,7 +851,7 @@ class ToolRegistry:
             )
         handler = self._handlers[name]
         try:
-            return _bounded(await handler(args), self.ctx.max_result_chars())
+            return await handler(args)
         except ToolInputError as exc:
             return _fail(name, str(exc), data={"code": "invalid_input"})
         except PandaError as exc:
@@ -1191,6 +1216,7 @@ class ToolRegistry:
         except json.JSONDecodeError:
             detail = result.stderr.strip()[-300:] or "no output"
             return _fail("grep", f"the search worker failed: {detail}")
+        unreadable = int(found.get("unreadable", 0))
         return _ok(
             "grep",
             {
@@ -1202,8 +1228,10 @@ class ToolRegistry:
                 "count": len(found["matches"]),
                 "matches": found["matches"],
                 "truncated": found["truncated"],
-                # R2-402: a count of 0 means "not found" only when the search was complete.
-                "search_complete": not (capped or too_large),
+                "files_unreadable": unreadable,
+                # R2-402: a count of 0 means "not found" only when the search was complete:
+                # every selected file searched and the match limit not reached.
+                "search_complete": not (capped or too_large or unreadable or found["truncated"]),
                 "files_skipped_too_large": too_large,
                 "file_cap_reached": capped,
                 **_grep_next_step(capped, too_large),
@@ -2089,7 +2117,9 @@ class ToolRegistry:
                 raw[number_id] = record
         else:
             raise ToolInputError("numbers.json must contain a list or object")
-        atomic_write_text(path, json.dumps(raw, indent=2, ensure_ascii=False) + "\n", mode=0o644)
+        text = json.dumps(raw, indent=2, ensure_ascii=False) + "\n"
+        _check_registry_size(path, len(text.encode("utf-8")))
+        atomic_write_text(path, text, mode=0o644)
         written = {
             _record_id(item, ("number_id", "id", "number")): item
             for item in _numbers_records(path)

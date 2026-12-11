@@ -868,14 +868,11 @@ class PolicyEngine:
             )
         # ask
         if approved:
-            return Decision(
-                action=decision.action,
-                resource=decision.resource,
+            # Only the effect and reason change: the command keeps its effect class.
+            return replace(
+                decision,
                 effect="allow",
-                risk=decision.risk,
-                rule_id=decision.rule_id,
                 reason=f"{decision.reason} (approved once)".strip(),
-                matched_rules=decision.matched_rules,
             )
         if interactive:
             return decision

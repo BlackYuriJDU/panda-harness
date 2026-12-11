@@ -88,12 +88,16 @@ fn bounded(result: (bool, String, Value), limit: usize) -> (bool, String, Value)
     if size <= limit {
         return (ok, content, data);
     }
-    let cut: String = content.chars().take(limit).collect();
-    let note = format!(
-        "\n[result truncated: {} of {size} characters omitted; narrow the request (a \
-         smaller range, a tighter pattern or a lower limit)]",
-        size - limit
-    );
+    let note = |omitted: usize| {
+        format!(
+            "\n[result truncated: {omitted} of {size} characters omitted; narrow the request \
+             (a smaller range, a tighter pattern or a lower limit)]"
+        )
+    };
+    // The notice counts against the budget, as in Python's `_bounded`.
+    let keep = limit.saturating_sub(note(size).chars().count());
+    let cut: String = content.chars().take(keep).collect();
+    let note = note(size - keep);
     if let Some(object) = data.as_object_mut() {
         object.insert("result_truncated".into(), json!(true));
         object.insert("result_chars".into(), json!(size));
@@ -583,10 +587,15 @@ mod tests {
 
     #[test]
     fn a_result_over_the_budget_is_cut_with_a_note() {
-        let result = (true, "y".repeat(20), json!({"ok": true}));
-        let (_, content, data) = bounded(result, 8);
-        assert!(content.starts_with("yyyyyyyy\n[result truncated: 12 of 20 characters"));
+        let result = (true, "y".repeat(500), json!({"ok": true}));
+        let (_, content, data) = bounded(result, 200);
+        // The notice counts against the budget, as in Python's `_bounded`.
+        assert!(content.chars().count() <= 200);
+        let kept = content.chars().take_while(|c| *c == 'y').count();
+        assert!(kept > 0);
+        let expected = format!("\n[result truncated: {} of 500 characters", 500 - kept);
+        assert!(content[kept..].starts_with(&expected));
         assert_eq!(data["result_truncated"], true);
-        assert_eq!(data["result_chars"], 20);
+        assert_eq!(data["result_chars"], 500);
     }
 }
