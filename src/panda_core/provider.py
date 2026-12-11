@@ -279,6 +279,121 @@ def parse_google_usage(raw: Any) -> Usage | None:
 _OPENAI_MESSAGE_KEYS = frozenset({"role", "content", "name", "tool_call_id"})
 
 
+def unique_tool_call_ids(messages: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Give every assistant tool call a distinct id across the history (R2-123).
+
+    A provider may reuse an id in a later step (or send none); Anthropic and the
+    Responses API reject or mis-pair repeated ids. A repeat is renamed
+    `<id>_<n>`, and the tool results right after that assistant message follow it.
+    """
+
+    seen: set[str] = set()
+    pending: dict[str, list[str]] = {}
+    out: list[dict[str, Any]] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        calls = message.get("tool_calls") if role == "assistant" else None
+        if isinstance(calls, list) and calls:
+            pending = {}
+            renamed: list[Any] = []
+            for call in calls:
+                if not isinstance(call, dict):
+                    renamed.append(call)
+                    continue
+                old = str(call.get("id") or "")
+                new = old
+                if not old or old in seen:
+                    base, n = old or "call", 2
+                    while f"{base}_{n}" in seen:
+                        n += 1
+                    new = f"{base}_{n}"
+                seen.add(new)
+                pending.setdefault(old, []).append(new)
+                renamed.append(call if new == old else {**call, "id": new})
+            out.append(_rename_replayed_tool_uses({**message, "tool_calls": renamed}, calls))
+            continue
+        if role == "tool":
+            old = str(message.get("tool_call_id") or "")
+            queue = pending.get(old)
+            if queue:
+                new = queue.pop(0)
+                out.append(message if new == old else {**message, "tool_call_id": new})
+                continue
+        out.append(message)
+    return out
+
+
+def _rename_replayed_tool_uses(
+    message: dict[str, Any], original: list[Any]
+) -> dict[str, Any]:
+    """Give the replayed Anthropic `tool_use` blocks the same new ids as the calls.
+
+    Signed thinking blocks are replayed verbatim; only the `tool_use` ids change,
+    in call order, so the renamed results still pair with them.
+    """
+
+    meta = message.get("provider_meta")
+    if not isinstance(meta, dict):
+        return message
+    blocks = meta.get("anthropic_content")
+    if not isinstance(blocks, list):
+        return message
+    queue: dict[str, list[str]] = {}
+    for before, after in zip(original, message["tool_calls"], strict=False):
+        if isinstance(before, dict) and isinstance(after, dict):
+            queue.setdefault(str(before.get("id") or ""), []).append(str(after.get("id")))
+    changed = False
+    replayed: list[Any] = []
+    for block in blocks:
+        if isinstance(block, dict) and block.get("type") == "tool_use":
+            ids = queue.get(str(block.get("id") or ""))
+            if ids:
+                new = ids.pop(0)
+                if new != block.get("id"):
+                    block = {**block, "id": new}
+                    changed = True
+        replayed.append(block)
+    if not changed:
+        return message
+    return {**message, "provider_meta": {**meta, "anthropic_content": replayed}}
+
+
+def _pair_chat(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Every chat tool call is answered right after it, and no result is orphaned (R2-124).
+
+    The same repair the other protocols get (ADP-001): a missing result becomes
+    NO_TOOL_RESULT, and a tool message with no call before it is dropped.
+    """
+
+    out: list[dict[str, Any]] = []
+    index = 0
+    while index < len(messages):
+        message = messages[index]
+        index += 1
+        if message.get("role") == "tool":
+            continue  # not directly after its call: orphaned (by trimming, for instance)
+        out.append(message)
+        calls = message.get("tool_calls") if message.get("role") == "assistant" else None
+        if not calls:
+            continue
+        ids = [str(call.get("id") or "") for call in calls if isinstance(call, dict)]
+        results: dict[str, dict[str, Any]] = {}
+        while index < len(messages) and messages[index].get("role") == "tool":
+            result = messages[index]
+            index += 1
+            call_id = str(result.get("tool_call_id") or "")
+            if call_id in ids and call_id not in results:
+                results[call_id] = result
+        for call_id in ids:
+            out.append(
+                results.get(call_id)
+                or {"role": "tool", "tool_call_id": call_id, "content": NO_TOOL_RESULT}
+            )
+    return out
+
+
 def sanitize_messages_for_openai(
     messages: Sequence[dict[str, Any]],
 ) -> list[dict[str, Any]]:
@@ -290,9 +405,7 @@ def sanitize_messages_for_openai(
 
     cleaned: list[dict[str, Any]] = []
     pending_images: list[tuple[str, str]] = []
-    for message in messages:
-        if not isinstance(message, dict):
-            continue
+    for message in unique_tool_call_ids(messages):
         if pending_images and message.get("role") != "tool":
             cleaned.append(_tool_images_message(pending_images))
             pending_images = []
@@ -326,7 +439,7 @@ def sanitize_messages_for_openai(
         cleaned.append(item)
     if pending_images:
         cleaned.append(_tool_images_message(pending_images))
-    return cleaned
+    return _pair_chat(cleaned)
 
 
 def _image_parts(value: Any) -> list[tuple[str, str]]:
@@ -396,8 +509,9 @@ def _tool_input(arguments: Any) -> dict[str, Any]:
         return {}
     try:
         value = json.loads(arguments)
-    except json.JSONDecodeError:
-        # The tool result already reports the parse failure to the model.
+    except (json.JSONDecodeError, RecursionError):
+        # The tool result already reports the parse failure (or the nesting) to the
+        # model; replaying the history must not abort the turn (R2-121).
         return {}
     return value if isinstance(value, dict) else {}
 
@@ -577,6 +691,7 @@ def convert_messages_for_anthropic(
     the result always alternates user/assistant.
     """
 
+    messages = unique_tool_call_ids(messages)
     system_parts: list[str] = []
     converted: list[dict[str, Any]] = []
     for message in messages:
@@ -717,6 +832,7 @@ def convert_messages_for_responses(
     which is the stateless shape the Responses API expects.
     """
 
+    messages = unique_tool_call_ids(messages)
     system_parts: list[str] = []
     items: list[dict[str, Any]] = []
     for message in messages:
@@ -878,6 +994,7 @@ def convert_messages_for_google(
     requires for multi-turn tool use.
     """
 
+    messages = unique_tool_call_ids(messages)
     system_parts: list[str] = []
     contents: list[dict[str, Any]] = []
     pending_names: dict[str, str] = {}
@@ -1025,11 +1142,14 @@ class ToolCall:
             return {}
         try:
             value = json.loads(self.arguments)
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
+            # R2-121: nesting deep enough to exhaust the parser's recursion is a bad
+            # argument like any other, not a crash of the turn.
+            message = exc.msg if isinstance(exc, json.JSONDecodeError) else type(exc).__name__
             raise ProviderError(
                 f"model returned invalid JSON arguments for tool {self.name}",
                 hint="the tool call was not executed; retry the turn",
-                details={"tool": self.name, "error": exc.msg},
+                details={"tool": self.name, "error": message},
             ) from exc
         if not isinstance(value, dict):
             raise ProviderError(
@@ -1788,7 +1908,9 @@ class OpenCodeProvider:
                     )
                 async for data in _sse_data(response):
                     if data == "[DONE]":
-                        terminal = True
+                        # R2-120: `[DONE]` ends an OpenAI chat stream only. Here the end
+                        # is the protocol's own terminal event; without it the stream was
+                        # cut off, whatever sentinel follows.
                         break
                     try:
                         chunk = json.loads(data)
@@ -1988,7 +2110,9 @@ class OpenCodeProvider:
                     )
                 async for data in _sse_data(response):
                     if data == "[DONE]":
-                        terminal = True
+                        # R2-120: `[DONE]` ends an OpenAI chat stream only. Here the end
+                        # is the protocol's own terminal event; without it the stream was
+                        # cut off, whatever sentinel follows.
                         break
                     try:
                         chunk = json.loads(data)
@@ -2182,7 +2306,9 @@ class OpenCodeProvider:
                     )
                 async for data in _sse_data(response):
                     if data == "[DONE]":
-                        terminal = True
+                        # R2-120: `[DONE]` ends an OpenAI chat stream only. Here the end
+                        # is the protocol's own terminal event; without it the stream was
+                        # cut off, whatever sentinel follows.
                         break
                     try:
                         chunk = json.loads(data)

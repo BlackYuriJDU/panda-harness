@@ -31,6 +31,7 @@ dependencies = [
   "pydantic>=2.8,<3",
   "httpx>=0.27,<1",
   "textual>=0.79,<7",
+  "jsonschema>=4.23,<5",
 ]
 
 [project.optional-dependencies]
@@ -63,6 +64,7 @@ packages = ["src/panda_core", "src/panda_cli"]
 include = [
   "/src",
   "/schemas",
+  "/fixtures",
   "/docs",
   "/assets",
   "/tools",
@@ -105,6 +107,9 @@ ignore = ["S101"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Tests share helpers (`from tests.test_agent import make_agent`); `pytest` run as a
+# console script does not put the project root on sys.path, `python -m pytest` does.
+pythonpath = ["."]
 addopts = "-ra"
 markers = [
   "integration: requires a real corpus and external tools (skipped by default)",

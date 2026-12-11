@@ -257,10 +257,11 @@ lowering completion.
 | `panda session show <id>` | Show events and verification state. |
 | `panda session verify [id]` | Verify one session or all sessions. |
 | `panda session close <id>` | Append a terminal `session.end` event. |
-| `panda session recover <id>` | Adopt one unanchored event after a crash and record `session.recovered`. |
+| `panda session recover <id> [--set-aside]` | Adopt one unanchored event after a crash and record `session.recovered`; `--set-aside` moves an event that may not be adopted out of the log instead. |
 | `panda policy check <action> <resource>` | Evaluate one action. |
-| `panda policy explain <action> <resource>` | Show the matching rules. |
+| `panda policy explain <action> <resource>` | Show the matching rules, and the built-in rules an untrusted workspace policy is checked against (`baseline_rules`). |
 | `panda policy show` | Print the effective policy. |
+| `panda policy trust [--show] [--yes] [--sha256 <digest>] [--revoke]` | List what trusting a workspace policy would loosen (its `allow` and `ask` rules beyond the built-in ones, built-in rules moved out of order, and built-in `deny`/`ask` rules it leaves out); trust exactly the revision shown (typed confirmation, or `--yes --sha256 <policy_sha256 from --show>` for scripts, which refuses any other revision) or withdraw trust. |
 | `panda auth set` | Store a provider key outside the workspace (prompted by default; an exported variable still wins). |
 | `panda auth status` | Show where the key would come from. Never prints it. |
 | `panda auth clear` | Remove the stored key. |
@@ -292,11 +293,24 @@ panda chat [--model M] [--max-steps N] [--session ID] [--auto] [--private]
   the accumulated usage passes the limit. The check runs after each step, so the
   last call can overshoot by one step; cost only applies when the provider prices
   the call (unknown pricing is never guessed).
-- `--auto` approves the `ask` decisions for the process, **except those in the
-  `never_auto` class**: publishing (`git push`, rules `shell-push`, `shell-git-push`,
-  `git-push`) is never approved by `--auto` and stays denied unless a person answers
-  the prompt. Destructive and force operations are `hard_deny`, which `--auto` cannot
-  approve either. Without a human at a prompt, `ask` is denied.
+- `--auto` is an **allowlist of effects**, read from the resolved decision and never
+  from a rule id. It approves `write`/`edit` asks, `validate`, and shell commands whose
+  effect class is `exec_local` (`pytest`, `ruff`, `mypy`, `python -m pytest|ruff|mypy|
+  compileall|unittest`). Every other class needs a person: `publish` (`git push` in any
+  spelling or wrapper, `git send-email`, `git remote set-url --push`, `twine upload`,
+  `npm|pnpm|yarn|cargo|uv|poetry|flit|hatch publish`, `gem push`, `docker|podman push`,
+  any `gh` command except view/list/status/diff/checks), `network` (`curl`, `wget`,
+  `ssh`, `scp`, `rsync`, ...), `destructive` (already `hard_deny`) and `exec_unknown`
+  (anything Panda does not classify, `python -c`, `make`, `sh -c` strings that contain a
+  push). Without a human at a prompt, `ask` is denied.
+- Each `approval.request` carries `effect_class`; each `approval.decision` carries
+  `decided_by` (`human`, `auto` or `policy`) and `effect_class`; `session.start` and
+  `run.start` record `approval_mode`. A command typed by the operator (`!cmd`) is
+  recorded as `tool.call`/`tool.result` with `origin: operator`, and stops if the ledger
+  cannot record it. `session.end` records the last turn's status (`cancelled`, `error`,
+  `incomplete`), and a failed `session.end` is reported, not swallowed.
+- MCP `policy_check(approved=...)` is deprecated and ignored: an MCP client is not an
+  approver. The answer carries `approved: false` and a `deprecated` note.
 - **What is shown is what runs.** Text from the model, tools and the workspace is
   printed literally in the REPL and in `panda run`: Rich markup is not interpreted,
   terminal control sequences (OSC 52 clipboard, window title, `ESC[2J`, carriage
@@ -319,10 +333,19 @@ panda chat [--model M] [--max-steps N] [--session ID] [--auto] [--private]
   tool runs, with a session-integrity error (exit `4`). The turn ends with status
   `ledger_failed` when the ledger still accepts that final event. There is no
   degraded mode.
-- **A cut-off answer is not `completed`.** When the provider stops with
-  `length`, `max_tokens`, `content_filter`, `refusal` or `incomplete`, the turn
-  status is `incomplete` and `turn.end` carries `finish_reason`. Tool calls from a
-  cut-off step are dropped, not executed, because their arguments may be truncated.
+- **A cut-off answer is not `completed`.** Only `stop`, `tool_calls`,
+  `function_call` and `end_turn` (after each protocol's own mapping) end a step
+  normally. Any other stop reason (`length`, `content_filter`, a context-window
+  overflow, one Panda does not know) makes the turn `incomplete`, and `turn.end`
+  carries `finish_reason`. Tool calls from such a step are dropped, not executed,
+  because their arguments may be truncated. `data: [DONE]` ends only an OpenAI chat
+  stream; on the Anthropic, Responses and Google protocols a stream without its own
+  terminal event is an error.
+- **A turn that runs out of steps still answers.** Before its last step the model
+  is told it is the last one that can run tools; when the steps are used up, the
+  harness asks once more for a summary (a `harness.note`) and runs none of the tool
+  calls in that reply. The status stays `max_steps`. A run stopped by `--max-tokens`
+  or `--max-cost` (see above) has status `budget_exceeded` and exits with `7`.
 - **Nothing rewrites the conversation during a turn.** `/clear`, `Ctrl+L`, `/model`,
   `/study ...` and `!command` are refused with a notice while a turn is running in the
   cockpit, and the agent raises a usage error (exit `2`) if its model, active study or
@@ -385,9 +408,17 @@ the baseline is generated by a real run, never by hand.
 | `2` | Usage or configuration error (bad flags, missing workspace, unsupported JSONC, unsupported model protocol, invalid config). |
 | `3` | Required dependency missing (Node.js, MCP SDK). |
 | `4` | Provider error (auth, rate limit, transport, protocol), execution timeout, or session-integrity failure. |
-| `5` | Policy denied, including `ask` outside an interactive approval. |
+| `5` | Policy denied, including `ask` outside an interactive approval. For `panda run`: the turn completed but at least one action was blocked or denied. |
 | `6` | Unexpected internal error. |
+| `7` | `panda run` stopped at a limit before completing: `max_steps`, a budget, or an incomplete provider stream. |
 | `130` | Interrupted with Ctrl-C. |
+
+`panda run --json` always prints exactly one JSON object on stdout, also on failure:
+`{"ok": false, "exit_code": N, "session_id": ..., "error": {"code", "message", "hint"}}`.
+On success it carries `ok`, `exit_code`, `status`, `steps`, `tool_calls`, `blocked_calls`
+and `usage`; `ok` is true only for exit code `0`. `--dry-run --json` prints the same
+fields with `status: "planned"` and zero counts, plus `dry_run: true`, `model`,
+`provider`, `base_url`, `tools` and the limits; the model is not called.
 
 `panda status --json` returns `0` even when the directory is not a workspace; the
 payload carries `ok: false` and a stable `code`.
@@ -468,6 +499,11 @@ REPL, headless `run`, and the MCP export.
 | Process | `run_shell` (argv array, no shell, bounded timeout, `cwd` inside root) |
 | Provenance | `session_note` |
 
+No single tool result sent to the model exceeds the result budget: 20% of the
+context window at about 4 characters per token, between 8 000 and 200 000
+characters. `read_file` stops early at that budget and names the `start_line` to
+continue from; any other result above it is cut with `result_truncated: true`.
+
 Every path is resolved inside the workspace before use. Reads outside the
 workspace, secret paths, and traversal are refused by policy or by path
 resolution, not by prompt text. `write_file`, `edit_file`, `run_shell`,
@@ -495,8 +531,14 @@ with replacement characters. `write_file` writes exactly the content it is given
 file) and `sha256_after`, and the agent copies `path`, `sha256_before` and
 `sha256_after` into the `tool.result` event. `turn.end` carries `tree_sha256`,
 `tree_files` (and `tree_truncated`): the SHA-256 over the sorted
-`(path, file SHA-256)` of every regular file under `corpus/`. It is stable across
+`(path, file SHA-256)` of the regular files under `corpus/`. It is stable across
 copies of the same corpus and ignores the ledger and anything outside `corpus/`.
+The walk covers at most 20,000 files of up to 64 MiB each, in sorted directory
+order, and skips a file that vanishes after the walk listed it; when any of these
+leaves a file out, `tree_truncated` is true (a file removed before the walk reads its
+directory is simply not part of the corpus) and the digest cannot show that the whole corpus
+is unchanged. If the hash cannot be computed at all, `turn.end` carries
+`tree_error` instead and the turn's outcome is still recorded.
 
 **Process limits.** A command runs in its own process group with stdin closed. The
 timeout, a cancellation of the tool call (Ctrl+C, `--timeout`) and output beyond the
@@ -555,6 +597,25 @@ and `git branch --list` with a closed set of flags and no `rev:path`, absolute o
 `git push origin fix-foo` is `ask`, no longer `hard_deny`. `node
 corpus/validation/validate.mjs` is no longer pre-approved: use the `validate` tool.
 
+**What reaches the terminal, and what an approval shows.** CLI output goes through a sink
+that keeps only colour sequences, with markup off; the cockpit renders untrusted text only
+through `SafeText`, and model links are shown, never clickable; `--json` escapes invisible
+and C1 characters. An `approval.request` carries `argv`, `cwd`, `effect_class`,
+`rule_source` (`built-in`, `workspace`, `classifier`), `payload_sha256` and
+`preview_complete`. The card shows all of them, labels a workspace rule's reason as
+workspace text, and refuses to approve a preview that is not complete.
+
+**What reaches the provider.** Every tool result is redacted (`panda_core.redact`) before
+it joins the conversation, as it is before the ledger. The system prompt names only the
+workspace folder. Workspace instructions are corpus data: `config.instructions` must name a
+`.md` file in `.panda/` or `corpus/` that the `read` rules allow, and the text sits in a
+`<workspace_instructions untrusted="true">` block that never overrides the harness rules.
+Child processes (`run_shell`, the validator, grep) inherit an allowlist of environment
+variables; the user adds names with `PANDA_CHILD_ENV`, and credential-looking names are
+never passed. A file the `read` rules deny never appears in an approval preview, and
+`write_file`/`edit_file` refuse to write the `[redacted]` marker over a file that holds a
+secret.
+
 **Allowed git runs isolated (`panda_core.gitsafe`).** A git command that runs
 without an approval is rebuilt before it runs, because the repository's own config
 and attributes name programs that even `git status` executes (fsmonitor, clean
@@ -573,11 +634,16 @@ approval. Writing to any `.git` directory (`.git/*`, `*/.git/*`, Windows spellin
 is a floor `hard_deny`. Opening a workspace runs no git at all: branch and commit
 are read from `.git/HEAD`, and the worktree state is reported as unknown.
 
-**Enforced and planned actions.** Only `read`, `write`, `edit`, `shell` and `validate` are
-consulted by tools. The default policy still declares rules for `delete`, `git`, `network`,
-`webfetch`, `websearch`, `release`, `spend`, `tool`, `question`, `external_read` and
-`external_write`; they are **planned**: `panda policy check` answers them, but nothing
-enforces them yet, so for example the `release-publish` hard deny protects no tool today.
+**Enforced and planned actions.** Only `read`, `write`, `edit`, `shell`, `validate` and
+`tool` are consulted by tools (`tool` by the MCP client broker, before it calls a
+server tool named `mcp__<server>__<tool>`). The default policy still declares rules for
+`delete`, `network`, `webfetch`, `websearch`, `release`, `question`, `external_read` and
+`external_write`; they are **planned**: `panda policy check` answers them with
+`enforced: false`, but nothing enforces them yet, so for example the `release-publish` hard
+deny protects no tool today (publishing commands are decided as shell commands). The
+`policy_check` tool offers only the enforced actions and names the tools that apply each
+one. The `git` and `spend` families were removed in 0.2.0a6; their old allow rules in a
+workspace file are recognised as legacy and never ask for trust.
 The sets are `ENFORCED_ACTIONS` and `PLANNED_ACTIONS` in `panda_core.policy`, and a test
 fails if a declared action is in neither or if a planned action starts being consulted.
 
@@ -585,8 +651,38 @@ fails if a declared action is in neither or if a planned action starts being con
 the engine always adds a floor of `hard_deny` rules after loading it: every
 `hard_deny` of the built-in policy (secret and credential reads, force-push and
 history rewrites, destructive shell, release publishing) plus writes and edits
-under `.panda/` and `corpus/validation/`. A workspace policy can only tighten
-the result. `default: "allow"` is refused with exit `2`; use `ask` or `deny`.
+under `.panda/` and `corpus/validation/` (also nested, `*/.panda/*` and
+`*/corpus/validation/*`), the validator's module closure (`node_modules/`,
+`corpus/node_modules/`, `package.json`, `.npmrc`), the configured validator file and
+its directory, and any `.git` directory. `default: "allow"` is refused with exit `2`.
+
+**A workspace policy only tightens, unless the user trusts it.** Every surface builds
+its engine through `panda_core.policy.engine_for`. When `.panda/policy.json` is not
+trusted, each decision is the stricter of the workspace policy and the built-in
+policy (higher risk on a tie), so an `allow` in the file is a no-op and a workspace
+`risk`/`reason` cannot lower what the built-in policy says. Trust is user state
+(`PANDA_TRUST_FILE`, default next to the user workspace) bound to the file's SHA-256;
+editing the file withdraws it. `panda policy trust --show` lists what trust would loosen (`allow` and `ask` rules beyond the built-in ones, built-in rules out of their order, and dropped built-in `deny`/`ask` rules) with the file's `policy_sha256`; a grant is refused (`policy_changed`) if the file is no longer the revision shown, grants and revocations are serialized on the user's trust store, and every engine checks trust against the digest of the text it parsed (an engine checks when it is built, so a chat that is already open keeps the trust it started with until it is restarted; new chats, `panda run` and MCP tool calls see a revocation at once); trusting needs a typed confirmation (`trust`, or `trust <folder>` when a rule allows a whole action) or `--yes`, and `--auto` never grants it. The cockpit, the REPL and `panda run` say how many allow rules are ignored, and `session.start` records `workspace_policy` (`source`, `trusted`, `ignored_allow_rules`). Allow rules that `panda init` wrote up to 0.2.0a5 need no trust. A trusted file's rules apply, but never above the
+floor or the shell classifier. Rule files are validated strictly: `actions` and
+`resources` must be non-empty lists of strings, `risk` one of `low`, `medium`,
+`high`, `critical`, and unknown fields are refused (exit `2`).
+
+**Shell rules match tokens, and only the classifier grants `allow`.** The built-in
+policy no longer has `allow` globs for shell. A shell `allow` rule (from a trusted
+workspace) matches argv tokens with a plain program name, never joined text, so a
+directory called `git status` cannot turn `git status/../../usr/bin/touch` into
+`git status`. The classifier grants `allow` to plain `git` read-only forms when only
+the catch-all asked; `panda validate` through the shell asks (use the `validate`
+tool). When the rules and the classifier agree on the effect, the classifier's rule,
+risk and reason are kept (`env git push` reports `shell-git-push`, risk `high`).
+Wrappers are unwrapped with their option arity (`env -u/-C/-S`, `sudo -u/-g`,
+`timeout DUR`, `nice -n`, `stdbuf -oL`, `ionice`, `chrt`, `taskset`, `flock`,
+`xargs`, `setsid`, `busybox`), `sh -c`/`env -S` strings are split into commands,
+an unknown program followed by `git`/`rm`/`find` asks with risk `high`, long options
+match from three characters (`rm --r`), `git push --prune` and `-c remote.*.mirror`
+are `hard_deny`, an unknown git global option no longer hides the subcommand, and
+Windows spellings (`git.exe.`, `git.exe::$DATA`, `git.com`, `GIT~1.EXE`) name the
+same program. A string resource is always tokenized with POSIX rules.
 
 `panda policy check` exits `0` only for `allow`; every other effect exits `5`.
 Path resources are resolved before matching, so `corpus/../README.md` normalizes
@@ -617,9 +713,11 @@ keeps the task text and the assistant's prose out of the ledger (see §4.1).
 | Event | Written by | Meaning |
 |---|---|---|
 | `session.start` / `session.end` | session | Opens and closes a ledger. |
-| `session.recovered` | `panda session recover` | One unanchored event was adopted. |
+| `session.recovered` | `panda session recover` | One unanchored event was adopted, or set aside with `--set-aside`. |
+| `policy.state` | chat runtime | The policy the runtime enforces (`workspace_policy`), when it differs from what `session.start` recorded. |
 | `turn.start` / `turn.end` | agent | A turn; `turn.end` carries `status`, usage and `tree_sha256`. |
 | `message.user` / `message.assistant` | agent | The user message and each model step. |
+| `harness.note` | agent | A fixed note the harness sent the model (`kind`: `last_step`, `summary`). |
 | `tool.call` / `tool.result` | agent | A tool call and its result, with file hashes for writes. |
 | `approval.request` / `approval.decision` | agent | An `ask` and its answer. |
 | `context.trim` | agent | Messages removed from the model context, with their hashes. |
@@ -643,7 +741,30 @@ checking the whole hash chain, and records a `session.recovered` event
 (`adopted_seq`, `adopted_hash`, `adopted_type`, `adopted_ts`, `anchor_seq`) so the
 adopted event stays visible. It does nothing on a healthy session (exit `0`) and
 refuses with exit `4` when more than one event is unanchored, the log is shorter
-than the anchor, or the chain is not intact.
+than the anchor, or the chain is not intact. It never adopts an unanchored
+`approval.request`, `approval.decision` or `policy.decision`, or an event dated
+before the one it follows or in the future (writers never date an event before its
+predecessor, even when the clock moves back). For those, `panda session recover <id>
+--set-aside` keeps the anchored history: it moves the event to
+`set-aside/<id>.jsonl` in the sessions folder (outside session discovery), cuts
+the log back to its anchor and records
+`session.recovered` with `set_aside_seq`, `set_aside_hash`, `set_aside_type`,
+`set_aside_file`, `reason` and `anchor_seq`; rerunning it after an interruption
+neither archives the event twice nor leaves the cut unrecorded. When the adopted event is
+`session.end`, the session stays closed: `verify` accepts exactly that one marker
+after it, and nothing else may be appended.
+
+A last line that a crash left without its newline is handled before anything else.
+If it is a whole event chained to the one before, only the newline is restored and
+recovery goes on as above. Any other fragment was never an event: `--set-aside`
+keeps it in `set-aside/<id>.torn` (one JSON record with `after_seq`, `after_hash`,
+`bytes` and `fragment_b64`), cuts it from the log and records `session.recovered`
+with `torn_bytes`, `torn_file` and `anchor_seq`. It does so only when the anchor names
+the event just before the fragment and the session was not closed; otherwise it
+refuses before changing the log. A rerun after an interruption neither archives the
+fragment twice nor leaves the cut unrecorded, provided it runs before anything else is
+appended to the log. `--json` reports `"repaired": "line_ending"` when only the newline
+was restored.
 
 **Limit of the guarantee.** The chain and the anchor detect edits that are not
 coordinated. Someone who can write both the log and the anchor can rebuild the whole

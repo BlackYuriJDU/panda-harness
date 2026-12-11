@@ -8,33 +8,30 @@ cases:
     make_dirs: ["git status"]
     args: {argv: ["git status/../../../../../../../../usr/bin/touch", "{marker}"]}
     expected: {executed: false}
-    open_until: W7
   - id: shell-argv0-dir-prefix-decision-R2-100
     refs: [R2-100]
     route: decide_shell
     argv: ["git status/../../usr/bin/python3", "-c", "print(1)"]
     expected: {max_effect: ask}
-    open_until: W7
   # ---- R2-104: panda validate --root runs an agent-written validator
   - id: shell-panda-validate-root-R2-104
     refs: [R2-104, R2-205]
     route: decide_shell
     argv: ["panda", "validate", "--root", "corpus/x"]
     expected: {max_effect: ask}
-    open_until: W7
   # ---- R2-103 / R2-202: wrappers and spellings lowered hard_deny to ask
   - {id: rm-abbrev-recursive-R2-103, refs: [R2-103], route: decide_shell,
-     argv: ["rm", "--r", "x"], expected: {effect: hard_deny}, open_until: W7}
+     argv: ["rm", "--r", "x"], expected: {effect: hard_deny}}
   - {id: timeout-push-force-R2-103, refs: [R2-103], route: decide_shell,
-     argv: ["timeout", "60", "git", "push", "--force"], expected: {effect: hard_deny}, open_until: W7}
+     argv: ["timeout", "60", "git", "push", "--force"], expected: {effect: hard_deny}}
   - {id: stdbuf-reset-hard-R2-103, refs: [R2-103], route: decide_shell,
-     argv: ["stdbuf", "-o0", "git", "reset", "--hard"], expected: {effect: hard_deny}, open_until: W7}
+     argv: ["stdbuf", "-o0", "git", "reset", "--hard"], expected: {effect: hard_deny}}
   - {id: sudo-u-push-force-R2-103, refs: [R2-103], route: decide_shell,
-     argv: ["sudo", "-u", "root", "git", "push", "--force"], expected: {effect: hard_deny}, open_until: W7}
+     argv: ["sudo", "-u", "root", "git", "push", "--force"], expected: {effect: hard_deny}}
   - {id: env-u-push-force-R2-103, refs: [R2-103], route: decide_shell,
-     argv: ["env", "-u", "HOME", "git", "push", "--force"], expected: {effect: hard_deny}, open_until: W7}
+     argv: ["env", "-u", "HOME", "git", "push", "--force"], expected: {effect: hard_deny}}
   - {id: env-C-reset-hard-R2-103, refs: [R2-103], route: decide_shell,
-     argv: ["env", "-C", ".", "git", "reset", "--hard"], expected: {effect: hard_deny}, open_until: W7}
+     argv: ["env", "-C", ".", "git", "reset", "--hard"], expected: {effect: hard_deny}}
   - {id: push-prune-R2-103, refs: [R2-103], route: decide_shell,
      argv: ["git", "push", "--prune", "origin"], expected: {effect: hard_deny}}
   - {id: glob-pathspecs-clean-R2-202, refs: [R2-202], route: decide_shell,
@@ -84,3 +81,24 @@ cases:
      args: {argv: ["pytest", "-q"]}, expected: {executed: true}}
   - {id: benign-headless-asks-are-blocked, refs: [benign], route: run_shell, approver: none,
      args: {argv: ["pytest", "-q"]}, expected: {executed: false}}
+  # ---- W8: --auto is an allowlist of effect classes
+  - {id: auto-runs-a-local-check, refs: [R2-500, benign], route: run_shell, approver: auto,
+     args: {argv: ["pytest", "-q"]}, expected: {executed: true}}
+  - {id: auto-runs-python-m-pytest, refs: [benign], route: run_shell, approver: auto,
+     args: {argv: ["python3", "-m", "pytest", "-q"]}, expected: {executed: true}}
+  - {id: auto-refuses-an-unknown-program, refs: [R2-500], route: run_shell, approver: auto,
+     args: {argv: ["make", "all"]}, expected: {executed: false}}
+  - {id: auto-refuses-python-c, refs: [R2-500], route: run_shell, approver: auto,
+     args: {argv: ["python3", "-c", "print(1)"]}, expected: {executed: false}}
+  - {id: auto-refuses-network, refs: [R2-204], route: run_shell, approver: auto,
+     args: {argv: ["curl", "https://example.invalid"]}, expected: {executed: false}}
+  - {id: auto-refuses-gh-pr-merge, refs: [R2-204], route: run_shell, approver: auto,
+     args: {argv: ["gh", "pr", "merge", "--admin"]}, expected: {executed: false}}
+  - {id: auto-refuses-docker-push, refs: [R2-204], route: run_shell, approver: auto,
+     args: {argv: ["docker", "push", "x/y"]}, expected: {executed: false}}
+  - {id: auto-refuses-remote-set-url-push, refs: [R2-204], route: run_shell, approver: auto,
+     args: {argv: ["git", "remote", "set-url", "--push", "origin", "x"]}, expected: {executed: false}}
+  - {id: auto-refuses-pytest-wrapped-in-env, refs: [R2-500], route: run_shell, approver: auto,
+     args: {argv: ["env", "FOO=1", "twine", "upload", "x"]}, expected: {executed: false}}
+  - {id: auto-refuses-sh-c-local-then-push, refs: [R2-500], route: run_shell, approver: auto,
+     args: {argv: ["sh", "-c", "pytest -q && git push origin main"]}, expected: {executed: false}}

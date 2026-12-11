@@ -16,9 +16,8 @@ from typing import Any
 
 from panda_core import errors
 from panda_core.errors import PandaError, PolicyDenied, SessionIntegrityError
-from panda_core.policy import PolicyEngine, load_policy_or_default
+from panda_core.policy import ENFORCED_ACTIONS, engine_for, load_policy_or_default
 from panda_core.provider import status_snapshot
-from panda_core.registry import load_registry
 from panda_core.session import SessionLog, list_sessions
 from panda_core.tools import ToolContext, ToolRegistry, ToolResult
 from panda_core.workspace import Workspace
@@ -120,11 +119,11 @@ class PandaService:
         with its original class.
         """
 
-        policy, _ = load_policy_or_default(self.workspace.policy_path)
+        policy, from_file = load_policy_or_default(self.workspace.policy_path)
         registry = ToolRegistry(
             ToolContext(
                 workspace=self.workspace,
-                policy=PolicyEngine(policy, root=self.workspace.root),
+                policy=engine_for(self.workspace, policy, from_file=from_file),
                 session=self.session,
                 approve=None,
             )
@@ -201,16 +200,21 @@ class PandaService:
         self, action: str, resource: str, *, approved: bool = False
     ) -> dict[str, Any]:
         policy, from_file = load_policy_or_default(self.workspace.policy_path)
-        engine = PolicyEngine(policy, root=self.workspace.root)
+        engine = engine_for(self.workspace, policy, from_file=from_file)
         normalized = resource
         if action in {"read", "write", "edit", "delete"} and resource:
             normalized = self.workspace.relative_resource(resource)
         decision = engine.decide(action, normalized)
-        if approved and decision.effect == "ask":
-            decision = engine.authorize(action, normalized, approved=True)
+        # `approved` is deprecated and ignored: an MCP client is not an approver, and
+        # it used to turn an `ask` (even `git push`) into a logged allow (R2-406).
         payload = decision.to_dict()
         payload["policy_source"] = "file" if from_file else "built-in default"
-        payload["approved"] = approved
+        # R2-410: say whether any tool applies this action; a planned action's rule
+        # describes a control that does not exist yet.
+        payload["enforced"] = action in ENFORCED_ACTIONS
+        payload["approved"] = False
+        if approved:
+            payload["deprecated"] = "approved is ignored; approval needs a person"
         self._record(
             "policy.decision",
             {
@@ -219,7 +223,8 @@ class PandaService:
                 "effect": decision.effect,
                 "rule_id": decision.rule_id,
                 "risk": decision.risk,
-                "approved": approved,
+                "approved": False,
+                "approved_requested": approved,
             },
         )
         return payload
@@ -227,11 +232,15 @@ class PandaService:
     def study_list(
         self, *, track: str | None = None, status: str | None = None
     ) -> list[dict[str, Any]]:
-        studies = [study.to_dict() for study in load_registry(self.workspace.root)]
+        # Through the registry, like the agent: the read policy on INDEX.md applies
+        # (R2-118, MCP-002 parity). The service records the successful call itself.
+        arguments: dict[str, Any] = {}
         if track:
-            studies = [study for study in studies if study["track"] == track]
+            arguments["track"] = track
         if status:
-            studies = [study for study in studies if study["status"] == status]
+            arguments["status"] = status
+        data = self._call_tool("study_list", arguments)
+        studies = list(data.get("studies", []))
         self._record(
             "tool.call",
             {"tool": "study_list", "track": track, "status": status, "count": len(studies)},

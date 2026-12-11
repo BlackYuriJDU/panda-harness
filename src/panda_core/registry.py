@@ -192,8 +192,8 @@ def load_registry(root: Path) -> list[Study]:
             hint="the corpus root must contain corpus/studies/INDEX.md",
         )
     try:
-        # The index is named by the workspace: a symlink or a non-regular file
-        # is refused, like every other workspace-named file.
+        # R2-109: the registry is corpus data; a linked or non-regular INDEX.md is
+        # refused, like every other workspace-named file.
         if path.stat().st_size > MAX_INDEX_BYTES:
             raise ConfigError(
                 f"study registry is larger than {MAX_INDEX_BYTES} bytes: {path}",

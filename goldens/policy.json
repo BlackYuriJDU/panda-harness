@@ -42,6 +42,8 @@
         "resources": [
           "*id_rsa*",
           "*id_ed25519*",
+          "*id_ecdsa*",
+          "*id_dsa*",
           "*/.ssh/*",
           "*/.aws/credentials"
         ],
@@ -81,7 +83,23 @@
           "*.keystore",
           "*.jks",
           "secrets.*",
-          "*/secrets.*"
+          "*/secrets.*",
+          ".envrc",
+          "*/.envrc",
+          ".kube/config",
+          "*/.kube/config",
+          "application_default_credentials.json",
+          "*/application_default_credentials.json",
+          ".vault-token",
+          "*/.vault-token",
+          "*.tfstate",
+          "*.tfstate.*",
+          ".s3cfg",
+          "*/.s3cfg",
+          ".boto",
+          "*/.boto",
+          ".htpasswd",
+          "*/.htpasswd"
         ],
         "risk": "critical"
       },
@@ -197,23 +215,6 @@
         "actions": [
           "shell"
         ],
-        "effect": "allow",
-        "id": "shell-readonly",
-        "reason": "",
-        "resources": [
-          "git status*",
-          "git diff*",
-          "git log*",
-          "git show*",
-          "git branch*",
-          "panda validate*"
-        ],
-        "risk": "low"
-      },
-      {
-        "actions": [
-          "shell"
-        ],
         "effect": "ask",
         "id": "shell-push",
         "reason": "",
@@ -272,72 +273,6 @@
       },
       {
         "actions": [
-          "git"
-        ],
-        "effect": "ask",
-        "id": "git-default-ask",
-        "reason": "",
-        "resources": [
-          "*"
-        ],
-        "risk": "medium"
-      },
-      {
-        "actions": [
-          "git"
-        ],
-        "effect": "allow",
-        "id": "git-readonly",
-        "reason": "",
-        "resources": [
-          "status*",
-          "diff*",
-          "log*",
-          "show*",
-          "branch*"
-        ],
-        "risk": "low"
-      },
-      {
-        "actions": [
-          "git"
-        ],
-        "effect": "ask",
-        "id": "git-push",
-        "reason": "",
-        "resources": [
-          "push*"
-        ],
-        "risk": "high"
-      },
-      {
-        "actions": [
-          "git"
-        ],
-        "effect": "hard_deny",
-        "id": "git-force-push",
-        "reason": "history rewrite",
-        "resources": [
-          "push*--force*",
-          "push*-f*",
-          "push*--mirror*"
-        ],
-        "risk": "critical"
-      },
-      {
-        "actions": [
-          "release"
-        ],
-        "effect": "allow",
-        "id": "release-build",
-        "reason": "",
-        "resources": [
-          "build*"
-        ],
-        "risk": "low"
-      },
-      {
-        "actions": [
           "release"
         ],
         "effect": "hard_deny",
@@ -345,18 +280,6 @@
         "reason": "v0.1 never publishes; use the release workflow with human approval",
         "resources": [
           "publish*"
-        ],
-        "risk": "critical"
-      },
-      {
-        "actions": [
-          "spend"
-        ],
-        "effect": "ask",
-        "id": "spend-default-ask",
-        "reason": "",
-        "resources": [
-          "*"
         ],
         "risk": "critical"
       },

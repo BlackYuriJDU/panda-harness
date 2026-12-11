@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import typer
+from rich.text import Text
 
 from panda_cli import render
 from panda_cli.terminal import reset_terminal as _reset_terminal
@@ -29,6 +30,8 @@ from panda_core.credentials import (
 from panda_core.display import sanitize_display
 from panda_core.errors import ConfigError, ExecutionTimeout, PandaError, UsageError
 from panda_core.limits import DEFAULT_MAX_STEPS
+from panda_core.policy import ENFORCED_ACTIONS, PLANNED_ACTIONS
+from panda_core.provider import Usage
 from panda_core.session import SessionLog, list_sessions
 from panda_core.version import __version__
 from panda_core.workspace import Workspace, resolve_chat_workspace
@@ -119,17 +122,37 @@ def _session_metadata(workspace: Workspace) -> dict[str, Any]:
     }
 
 
+def _agent_metadata(workspace: Workspace, approval_mode: str) -> dict[str, Any]:
+    """What an agent ledger records at its start, as ChatRuntime does for its own."""
+
+    from panda_cli.runtime import _policy_state
+    from panda_core.policy import engine_for, load_policy_or_default
+
+    policy, from_file = load_policy_or_default(workspace.policy_path)
+    engine = engine_for(workspace, policy, from_file=from_file)
+    return {
+        "workspace_policy": _policy_state(policy, from_file, engine),
+        "approval_mode": approval_mode,
+    }
+
+
 def _create_session(
     workspace: Workspace,
     label: str,
     *,
     private: bool = False,
+    approval_mode: str | None = None,
 ) -> SessionLog:
+    """A new ledger; an agent session (`approval_mode` given) records its policy state."""
+
     workspace.ensure_runtime_dirs()
+    metadata = _session_metadata(workspace)
+    if approval_mode is not None:
+        metadata.update(_agent_metadata(workspace, approval_mode))
     return SessionLog.create(
         workspace.sessions_dir,
         label=label,
-        metadata=_session_metadata(workspace),
+        metadata=metadata,
         private=private,
         redact_enabled=workspace.config.logging.redact,
     )
@@ -174,11 +197,21 @@ def _main(
     model: str | None = typer.Option(
         None, "--model", help="Model id for the cockpit (opencode-go/<model>)."
     ),
-    auto: bool = typer.Option(False, "--auto", help="Approve every `ask` action."),
+    auto: bool = typer.Option(
+        False,
+        "--auto",
+        help="Approve edits inside the write rules and local checks (pytest, ruff, mypy)."
+        " Never pushes, publishes, deletes, uses the network or runs unknown programs.",
+    ),
     max_steps: int = typer.Option(
         DEFAULT_MAX_STEPS, "--max-steps", min=1, max=200, help="Maximum model steps per turn."
     ),
-    session: str | None = typer.Option(None, "--session", help="Continue a Panda session."),
+    session: str | None = typer.Option(
+        None,
+        "--session",
+        help="Append to an existing session's ledger. The model starts without that"
+        " session's conversation.",
+    ),
     private: bool = typer.Option(False, "--private", help="Never persist task text."),
 ) -> None:
     if plain:
@@ -328,7 +361,8 @@ def auth_set(
         render.print_json({"ok": True, "provider": name, "path": str(path)})
         return
     render.console().print(
-        f"[green]stored[/green] {name} in {path} (mode 0600, outside the workspace)"
+        Text("stored", style=render.GREEN),
+        Text(f"{name} in {path} (mode 0600, outside the workspace)"),
     )
 
 
@@ -398,7 +432,7 @@ def auth_clear(
         render.print_json({"ok": True, "target": target, "removed": removed})
         return
     if removed:
-        render.console().print(f"[green]cleared[/green] {target}")
+        render.console().print(Text("cleared", style=render.GREEN), Text(str(target)))
     else:
         render.console().print(f"no stored key for {target}")
 
@@ -497,9 +531,19 @@ def run_command(
     task: list[str] | None = typer.Argument(None, help="Task for the autonomous Panda agent."),
     root: Path | None = typer.Option(None, "--root", "-r", help="Corpus root (default: cwd)."),
     model: str | None = typer.Option(None, "--model", help="Model id (opencode-go/<model>)."),
-    auto: bool = typer.Option(False, "--auto", help="Approve every `ask` action."),
+    auto: bool = typer.Option(
+        False,
+        "--auto",
+        help="Approve edits inside the write rules and local checks (pytest, ruff, mypy)."
+        " Never pushes, publishes, deletes, uses the network or runs unknown programs.",
+    ),
     json_output: bool = typer.Option(False, "--json", help="Emit a JSON result."),
-    session: str | None = typer.Option(None, "--session", help="Continue an existing session."),
+    session: str | None = typer.Option(
+        None,
+        "--session",
+        help="Append to an existing session's ledger. The model starts without that"
+        " session's conversation.",
+    ),
     private: bool = typer.Option(
         False, "--private", help="Persist only a hash of the task, never its text."
     ),
@@ -516,6 +560,44 @@ def run_command(
     dry_run: bool = typer.Option(False, "--dry-run", help="Print the plan; do not call the model."),
     quiet: bool = typer.Option(False, "--quiet", help="Do not print the session id."),
 ) -> None:
+    # --json always prints one object, also when the run fails before it starts
+    # (no task, no workspace, no session) or while it records its own failure.
+    started: dict[str, str | None] = {"session_id": None}
+    try:
+        _run_body(
+            started, task, root, model, auto, json_output, session, private,
+            max_steps, max_tokens, max_cost, timeout, dry_run, quiet,
+        )
+    except PandaError as exc:
+        if json_output:
+            render.print_json(_error_payload(exc, started["session_id"]))
+        raise
+    except OSError as exc:
+        error = PandaError(
+            f"filesystem error: {exc}",
+            hint="use a writable workspace with --root, or set PANDA_HOME",
+        )
+        if json_output:
+            render.print_json(_error_payload(error, started["session_id"]))
+        raise error from exc
+
+
+def _run_body(
+    started: dict[str, str | None],
+    task: list[str] | None,
+    root: Path | None,
+    model: str | None,
+    auto: bool,
+    json_output: bool,
+    session: str | None,
+    private: bool,
+    max_steps: int,
+    max_tokens: int | None,
+    max_cost: float | None,
+    timeout: int | None,
+    dry_run: bool,
+    quiet: bool,
+) -> None:
     import asyncio
 
     task_text = " ".join(task or []).strip()
@@ -528,13 +610,17 @@ def run_command(
         raise ConfigError(f"session already closed: {log.session_id}")
     if log is None:
         label = "run: " + (task_text[:60] if not private else "[private task]")
-        log = _create_session(workspace, label, private=private)
+        log = _create_session(
+            workspace, label, private=private, approval_mode="auto" if auto else "none"
+        )
+    started["session_id"] = log.session_id
 
     run_data = {
         "task": None if private or not workspace.config.logging.log_tasks else task_text,
         "task_sha256": hashlib.sha256(task_text.encode("utf-8")).hexdigest(),
         "task_chars": len(task_text),
         "private": private,
+        "approval_mode": "auto" if auto else "none",
         "model": selected_model,
         "provider": workspace.config.provider.name,
         "max_steps": max_steps,
@@ -551,11 +637,35 @@ def run_command(
         )
         log.append("run.plan", _shrink({**run_data, "tools": runtime.tools.names()}))
         _close_quietly(log, "planned")
-        typer.echo(f"model: {selected_model}")
         provider = workspace.config.provider
-        typer.echo(f"provider: {provider.name} ({provider.base_url})")
-        typer.echo(f"tools: {', '.join(runtime.tools.names())}")
-        typer.echo(f"session: {log.session_id}")
+        if json_output:
+            render.print_json(
+                {
+                    # The run success fields, with nothing run yet, plus the plan.
+                    "ok": True,
+                    "exit_code": 0,
+                    "status": "planned",
+                    "steps": 0,
+                    "tool_calls": 0,
+                    "blocked_calls": 0,
+                    "usage": Usage().to_dict(),
+                    "dry_run": True,
+                    "session_id": log.session_id,
+                    "model": selected_model,
+                    "provider": provider.name,
+                    "base_url": provider.base_url,
+                    "tools": runtime.tools.names(),
+                    "max_steps": max_steps,
+                    "max_tokens": max_tokens,
+                    "max_cost_usd": max_cost,
+                    "approval_mode": run_data["approval_mode"],
+                }
+            )
+        else:
+            typer.echo(f"model: {selected_model}")
+            typer.echo(f"provider: {provider.name} ({provider.base_url})")
+            typer.echo(f"tools: {', '.join(runtime.tools.names())}")
+            typer.echo(f"session: {log.session_id}")
         runtime.close("planned")
         return
 
@@ -578,10 +688,15 @@ def run_command(
             typer.echo(f"[tool] {name}: {state}", err=True)
 
     async def _execute() -> Any:
+        from panda_cli.runtime import policy_notice
+
         runtime = _runtime(
             workspace, log, selected_model, max_steps, private, auto,
             on_event=on_event, max_tokens=max_tokens, max_cost_usd=max_cost,
         )
+        notice = policy_notice(runtime.policy_state)
+        if notice and not quiet:
+            typer.echo(notice, err=True)
         try:
             return await runtime.ask(task_text)
         finally:
@@ -595,15 +710,15 @@ def run_command(
             )
         )
     except TimeoutError as exc:
-        log.append("run.error", {"code": "execution_timeout", "message": "run timed out"})
-        _close_quietly(log, "error")
+        _record_run_error(log, "execution_timeout", "run timed out")
         raise ExecutionTimeout(
             "run exceeded the timeout",
             hint="raise --timeout or narrow the task",
         ) from exc
     except PandaError as exc:
-        log.append("run.error", {"code": exc.code, "message": exc.message})
-        _close_quietly(log, "error")
+        # The caller prints the JSON envelope (R2-404); recording the failure must
+        # not replace the original error with a ledger error.
+        _record_run_error(log, exc.code, exc.message)
         raise
 
     log.append(
@@ -618,18 +733,48 @@ def run_command(
     _close_quietly(log, "ok" if result.status == "completed" else result.status)
     if not json_output and streamed["any"]:
         typer.echo()
+    exit_code = run_exit_code(result.status, result.blocked_calls)
     payload = {
-        "ok": result.status == "completed",
+        "ok": exit_code == 0,
+        "exit_code": exit_code,
         "model": selected_model,
         "provider": workspace.config.provider.name,
         **result.to_dict(),
     }
     if json_output:
         render.print_json(payload)
-    if result.status == "cancelled":
-        raise typer.Exit(130)
-    if result.status != "completed":
-        raise typer.Exit(1)
+    if exit_code:
+        raise typer.Exit(exit_code)
+
+
+def _record_run_error(log: SessionLog, code: str, message: str) -> None:
+    with contextlib.suppress(PandaError, OSError):
+        log.append("run.error", {"code": code, "message": message})
+    _close_quietly(log, "error")
+
+
+def run_exit_code(status: str, blocked_calls: int = 0) -> int:
+    """`panda run` status -> exit code (CONTRACT §5, R2-404).
+
+    0 completed with nothing blocked; 5 completed but an action was blocked or
+    denied; 7 stopped at a limit (max_steps, budget, incomplete stream); 130
+    cancelled. Errors keep their own codes (2, 3, 4, 6).
+    """
+
+    if status == "cancelled":
+        return 130
+    if status == "completed":
+        return 5 if blocked_calls else 0
+    return 7
+
+
+def _error_payload(error: PandaError, session_id: str | None) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "exit_code": error.exit_code,
+        "session_id": session_id,
+        "error": {"code": error.code, "message": error.message, "hint": error.hint},
+    }
 
 
 def _runtime(
@@ -693,11 +838,21 @@ def chat_command(
     root: Path | None = typer.Option(None, "--root", "-r", help="Corpus root (default: cwd)."),
     plain: bool = typer.Option(False, "--plain", help="Line REPL instead of the cockpit."),
     model: str | None = typer.Option(None, "--model", help="Model id (opencode-go/<model>)."),
-    auto: bool = typer.Option(False, "--auto", help="Approve every `ask` action."),
+    auto: bool = typer.Option(
+        False,
+        "--auto",
+        help="Approve edits inside the write rules and local checks (pytest, ruff, mypy)."
+        " Never pushes, publishes, deletes, uses the network or runs unknown programs.",
+    ),
     max_steps: int = typer.Option(
         DEFAULT_MAX_STEPS, "--max-steps", min=1, max=200, help="Maximum model steps."
     ),
-    session: str | None = typer.Option(None, "--session", help="Continue an existing session."),
+    session: str | None = typer.Option(
+        None,
+        "--session",
+        help="Append to an existing session's ledger. The model starts without that"
+        " session's conversation.",
+    ),
     private: bool = typer.Option(False, "--private", help="Never persist task text."),
 ) -> None:
     _start_chat(
@@ -736,7 +891,9 @@ def _start_chat(
         raise ConfigError(f"session already closed: {log.session_id}")
     if log is None:
         try:
-            log = _create_session(workspace, "cockpit", private=private)
+            log = _create_session(
+                workspace, "cockpit", private=private, approval_mode="auto" if auto else "human"
+            )
         except OSError as exc:
             raise PandaError(
                 f"cannot write the session ledger under {workspace.sessions_dir}",
@@ -1072,12 +1229,16 @@ def session_verify(
     if session_id:
         logs = [
             SessionLog.resolve(
-                workspace.sessions_dir, session_id, redact_enabled=workspace.config.logging.redact
+                workspace.sessions_dir,
+                session_id,
+                redact_enabled=workspace.config.logging.redact,
+                strict=False,
             )
         ]
     else:
+        # strict=False: a log with a damaged tail is opened so verify can report it.
         logs = [
-            SessionLog.open(path, redact_enabled=workspace.config.logging.redact)
+            SessionLog.open(path, redact_enabled=workspace.config.logging.redact, strict=False)
             for path in sorted(workspace.sessions_dir.glob("s_*.jsonl"))
         ]
     verifications = [log.verify() for log in logs]
@@ -1101,17 +1262,44 @@ def session_recover(
     session_id: str = typer.Argument(..., help="Session id or 'latest'."),
     root: Path | None = typer.Option(None, "--root", "-r", help="Corpus root (default: cwd)."),
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+    set_aside: bool = typer.Option(
+        False,
+        "--set-aside",
+        help="Move an unanchored event that cannot be adopted out of the log instead.",
+    ),
 ) -> None:
-    """Adopt a single event left unanchored by a crash and record `session.recovered`."""
+    """Adopt a single event left unanchored by a crash and record `session.recovered`.
+
+    An unanchored approval or policy decision, or an event dated out of order, is
+    never adopted. `--set-aside` keeps the anchored history, moves that event to
+    `set-aside/<session>.jsonl` and records it in `session.recovered`.
+    """
 
     workspace = _load_workspace(root)
+    # strict=False: a tail cut short by a crash is what recovery repairs.
     log = SessionLog.resolve(
-        workspace.sessions_dir, session_id, redact_enabled=workspace.config.logging.redact
+        workspace.sessions_dir,
+        session_id,
+        redact_enabled=workspace.config.logging.redact,
+        strict=False,
     )
-    recovered = log.recover()
+    recovered = log.recover(set_aside=set_aside)
+    # What recovery did is reported by recover itself, under the ledger lock.
+    moved = log.last_recovery == "set_aside"
     payload = {"ok": True, "session_id": log.session_id, "recovered": recovered}
+    if moved:
+        payload["set_aside"] = log.last_recovery_file
+    if log.last_recovery == "repaired":
+        payload["repaired"] = "line_ending"
     if json_output:
         render.print_json(payload)
+    elif moved:
+        typer.echo(
+            f"recovered {log.session_id}: the unrecoverable line was set aside in "
+            f"{log.last_recovery_file} and recorded"
+        )
+    elif log.last_recovery == "repaired":
+        typer.echo(f"recovered {log.session_id}: restored the line ending a crash removed")
     elif recovered:
         typer.echo(f"recovered {log.session_id}: one unanchored event adopted and recorded")
     else:
@@ -1140,17 +1328,20 @@ def session_close(
 
 # ---- policy ------------------------------------------------------------------
 def _policy_engine(workspace: Workspace) -> tuple[PolicyEngine, str]:
-    from panda_core.policy import PolicyEngine, load_policy_or_default
+    from panda_core.policy import engine_for, load_policy_or_default
 
     policy, from_file = load_policy_or_default(workspace.policy_path)
-    return PolicyEngine(policy, root=workspace.root), "file" if from_file else "built-in default"
+    engine = engine_for(workspace, policy, from_file=from_file)
+    return engine, "file" if from_file else "built-in default"
 
 
 @policy_app.command("check")
 @handle
 def policy_check(
     action: str = typer.Argument(
-        ..., help="read, write, edit, delete, shell, git, release, spend, tool."
+        ...,
+        help=f"Enforced: {', '.join(sorted(ENFORCED_ACTIONS))}. Planned (no tool applies "
+        f"them yet): {', '.join(sorted(PLANNED_ACTIONS))}.",
     ),
     resource: str = typer.Argument(..., help="Path, shell command, or tool name."),
     root: Path | None = typer.Option(None, "--root", "-r", help="Corpus root (default: cwd)."),
@@ -1169,11 +1360,17 @@ def policy_check(
         decision = engine.authorize(action, normalized, approved=True)
     payload = decision.to_dict()
     payload["policy_source"] = source
+    payload["workspace_policy_trusted"] = source == "file" and engine.baseline is None
     payload["approved"] = approve
+    payload["enforced"] = action in ENFORCED_ACTIONS  # R2-410
     if json_output:
         render.print_json(payload)
     else:
         render.decision_panel(decision)
+        if not payload["enforced"]:
+            typer.echo(
+                f"note: no tool applies `{action}` yet; this rule describes a planned control"
+            )
         if decision.effect == "ask":
             typer.echo("hint: rerun with --approve to allow this action once")
         elif decision.effect in {"deny", "hard_deny"}:
@@ -1197,18 +1394,22 @@ def policy_explain(
         else resource
     )
     decision = engine.decide(action, normalized)
-    matched = engine.matching_rules(action, normalized)
+    # An untrusted workspace file is checked against the built-in policy too, and
+    # its rule can be the one that decided: list those matches as well.
+    matched, baseline = engine.explain(action, normalized)
     if json_output:
         render.print_json(
             {
                 "ok": True,
                 "policy_source": source,
+                "workspace_policy_trusted": source == "file" and engine.baseline is None,
                 "decision": decision.to_dict(),
                 "matching_rules": [rule.to_dict() for rule in matched],
+                "baseline_rules": [rule.to_dict() for rule in baseline],
             }
         )
     else:
-        render.rules_table(matched, decision)
+        render.rules_table([*matched, *baseline], decision)
 
 
 @policy_app.command("show")
@@ -1233,6 +1434,107 @@ def policy_show(
         return
     typer.echo(f"policy: {'file' if from_file else 'built-in default'} ({workspace.policy_path})")
     render.rules_table(policy.rules)
+
+
+@policy_app.command("trust")
+@handle
+def policy_trust(
+    root: Path | None = typer.Option(None, "--root", "-r", help="Corpus root (default: cwd)."),
+    show: bool = typer.Option(
+        False, "--show", help="List what trusting would allow; change nothing."
+    ),
+    revoke: bool = typer.Option(
+        False, "--revoke", help="Withdraw trust in this workspace's policy."
+    ),
+    yes: bool = typer.Option(False, "--yes", help="Trust without the typed confirmation."),
+    sha256: str | None = typer.Option(
+        None,
+        "--sha256",
+        help="Trust only the revision with this policy_sha256 (from --show), so a file "
+        "changed after it was reviewed is refused.",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+) -> None:
+    """Trust this workspace's policy file, so its allow rules apply.
+
+    Untrusted, a workspace policy can only tighten the built-in policy. Trust is
+    stored outside the workspace and bound to the file's SHA-256: editing the file
+    withdraws it. The floor and the shell classifier always apply.
+    """
+
+    from panda_core.policy import load_policy
+    from panda_core.trust import (
+        dropped_rules,
+        grant,
+        is_trusted_digest,
+        is_wildcard,
+        loosening_rules,
+    )
+    from panda_core.trust import revoke as drop
+
+    workspace = _load_workspace(root)
+    if revoke:
+        removed = drop(workspace.root)
+        if json_output:
+            render.print_json({"ok": True, "revoked": removed})
+        else:
+            typer.echo("trust withdrawn" if removed else "this workspace was not trusted")
+        return
+    if not workspace.policy_path.is_file():
+        raise ConfigError(
+            "this workspace has no policy file; the built-in policy applies",
+            hint="nothing to trust",
+        )
+    # Everything below, the grant included, is about this one parsed revision.
+    policy = load_policy(workspace.policy_path)
+    digest = str(policy.source_sha256)
+    if sha256 is not None and sha256.strip().lower() != digest:
+        from panda_core.trust import PolicyChangedError
+
+        raise PolicyChangedError(
+            f"{workspace.policy_path} is not the revision with sha256 {sha256.strip()}; "
+            "nothing was trusted",
+            hint="review it again with `panda policy trust --show`",
+        )
+    rules = loosening_rules(policy)
+    dropped = dropped_rules(policy)
+    trusted = is_trusted_digest(workspace.root, digest)
+    listing = [
+        {**rule.to_dict(), "wildcard": is_wildcard(rule), "change": rule.effect}
+        for rule in rules
+    ] + [{**rule.to_dict(), "wildcard": False, "change": "dropped"} for rule in dropped]
+    if json_output and (show or not yes):
+        render.print_json(
+            {"ok": True, "trusted": trusted, "policy_sha256": digest, "loosening_rules": listing}
+        )
+        return
+    if not json_output:
+        render.trust_listing(workspace.policy_path, listing, trusted=trusted)
+    if show:
+        return
+    if not listing:
+        if not json_output:
+            typer.echo("nothing to trust: the file only tightens the built-in policy")
+        else:
+            render.print_json({"ok": True, "trusted": trusted, "loosening_rules": []})
+        return
+    if not yes:
+        if not sys.stdin.isatty():
+            raise ConfigError(
+                "trusting a policy needs a person at the terminal",
+                hint="rerun interactively, or pass --yes --sha256 <policy_sha256> after "
+                "reading `panda policy trust --show --json`",
+            )
+        word = "trust " + workspace.root.name if any(r["wildcard"] for r in listing) else "trust"
+        answer = typer.prompt(f"type `{word}` to trust these rules", default="", show_default=False)
+        if answer.strip() != word:
+            typer.echo("not trusted")
+            raise typer.Exit(code=5)
+    digest = grant(workspace.root, workspace.policy_path, expected_sha256=digest)
+    if json_output:
+        render.print_json({"ok": True, "trusted": True, "policy_sha256": digest})
+    else:
+        typer.echo(f"trusted policy sha256 {digest[:16]}; editing the file withdraws trust")
 
 
 # ---- study -------------------------------------------------------------------

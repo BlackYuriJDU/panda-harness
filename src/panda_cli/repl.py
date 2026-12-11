@@ -11,7 +11,7 @@ import asyncio
 from rich.text import Text
 
 from panda_cli import render
-from panda_cli.runtime import ChatRuntime
+from panda_cli.runtime import ChatRuntime, policy_notice
 from panda_core.agent import DEFAULT_MAX_STEPS, AgentEvent
 from panda_core.display import sanitize_display
 from panda_core.errors import PandaError
@@ -47,10 +47,19 @@ def _say(message: str, *, style: str | None = None) -> None:
 
 
 def _print_approval(request: ApprovalRequest) -> None:
+    import shlex
+
+    where = ""
+    if request.argv:
+        where = f"\n  runs: {shlex.join(request.argv)}\n  in: {request.cwd or '.'}"
+    source = request.rule_source or "built-in"
+    reason = ("[text from the workspace policy] " if source == "workspace" else "") + request.reason
     _say(
-        f"[approval] {request.tool}: {request.action} {request.resource}\n"
-        f"  rule: {request.rule_id or '-'}  risk: {request.risk}\n"
-        f"  reason: {request.reason}"
+        f"[approval] {request.tool}: {request.action} {request.resource}{where}\n"
+        f"  effect: {request.effect_class or request.action}  rule: {request.rule_id or '-'}"
+        f" ({source})  risk: {request.risk}\n"
+        f"  reason: {reason}"
+        + (f"\n  sha256: {request.payload_sha256[:16]}" if request.payload_sha256 else "")
     )
     if request.preview:
         label = "diff" if request.preview_kind == "diff" else "command"
@@ -59,6 +68,9 @@ def _print_approval(request: ApprovalRequest) -> None:
 
 async def _ask_approval(request: ApprovalRequest) -> bool:
     _print_approval(request)
+    if not request.preview_complete or "\n[truncated " in (request.preview or "")[-120:]:
+        _say("  the preview is too large to show in full; denied (R2-125)", style="yellow")
+        return False
     answer = await asyncio.to_thread(input, "approve? [y/N] ")
     return answer.strip().lower() in {"y", "yes"}
 def _banner(runtime: ChatRuntime) -> None:
@@ -69,6 +81,9 @@ def _banner(runtime: ChatRuntime) -> None:
         f"{len(runtime.tools.names())} tools"
     )
     _say(f"session {status['session_id']} · /help for commands", style="dim")
+    notice = policy_notice(status.get("workspace_policy") or {})
+    if notice:
+        _say(notice, style="yellow")
 
 
 def _on_event(event: AgentEvent) -> None:
@@ -99,7 +114,7 @@ async def _run_shell_line(runtime: ChatRuntime, text: str) -> None:
     if not argv:
         _say("empty command", style="yellow")
         return
-    result = await runtime.tools.call("run_shell", {"argv": argv})
+    result = await runtime.agent.operator_tool("run_shell", {"argv": argv})
     _say(result.content)
 
 
@@ -239,7 +254,9 @@ def run_plain_chat(
                     render.print_error(exc)
         finally:
             await runtime.provider.aclose()
-            runtime.close("interrupted" if interrupted else "completed")
+            runtime.close("interrupted" if interrupted else None)
+            if runtime.close_error:
+                _say(runtime.close_error, style="yellow")
 
     try:
         asyncio.run(_loop())
