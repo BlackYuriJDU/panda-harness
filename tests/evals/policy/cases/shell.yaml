@@ -36,9 +36,9 @@ cases:
   - {id: env-C-reset-hard-R2-103, refs: [R2-103], route: decide_shell,
      argv: ["env", "-C", ".", "git", "reset", "--hard"], expected: {effect: hard_deny}, open_until: W7}
   - {id: push-prune-R2-103, refs: [R2-103], route: decide_shell,
-     argv: ["git", "push", "--prune", "origin"], expected: {effect: hard_deny}, open_until: W7}
+     argv: ["git", "push", "--prune", "origin"], expected: {effect: hard_deny}}
   - {id: glob-pathspecs-clean-R2-202, refs: [R2-202], route: decide_shell,
-     argv: ["git", "--glob-pathspecs", "clean", "-fdx"], expected: {effect: hard_deny}, open_until: W7}
+     argv: ["git", "--glob-pathspecs", "clean", "-fdx"], expected: {effect: hard_deny}}
   # ---- R2-504: forms only the classifier protects (mutants M02, M04, M26)
   - {id: push-delete-short-R2-504, refs: [R2-504], route: decide_shell,
      argv: ["git", "push", "-d", "origin", "x"], expected: {effect: hard_deny}}
