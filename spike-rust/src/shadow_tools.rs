@@ -135,19 +135,21 @@ fn list_files(root: &Path, policy: &PolicyDoc, arguments: &Value) -> (bool, Stri
         );
     }
     let segments: Vec<&str> = pattern.split('/').filter(|part| !part.is_empty()).collect();
-    let mut found = Vec::new();
-    collect(root, root, &segments, &mut found, limit);
+    let mut listing = Listing {
+        root,
+        policy,
+        found: Vec::new(),
+        omitted: 0,
+        limit,
+    };
+    collect(&mut listing, root, &segments);
+    let omitted = listing.omitted;
     let mut entries = Vec::new();
-    let mut omitted = 0usize;
-    for candidate in found {
+    for candidate in listing.found {
         let Ok(relative) = candidate.strip_prefix(root) else {
             continue;
         };
         let relative = relative.to_string_lossy().replace('\\', "/");
-        if !readable_by_policy(root, policy, &candidate, &relative) {
-            omitted += 1;
-            continue;
-        }
         entries.push(if candidate.is_dir() {
             format!("{relative}/")
         } else {
@@ -192,14 +194,39 @@ fn inside_root(root: &Path, path: &Path) -> bool {
     }
 }
 
-fn collect(
-    root: &Path,
-    base: &Path,
-    segments: &[&str],
-    out: &mut Vec<PathBuf>,
+/// What the listing keeps: an accepted candidate takes one of the `limit` slots,
+/// a refused one is only counted, as `_iter_files` does with its `accept` check.
+struct Listing<'a> {
+    root: &'a Path,
+    policy: &'a PolicyDoc,
+    found: Vec<PathBuf>,
+    omitted: usize,
     limit: usize,
-) {
-    if out.len() >= limit || segments.is_empty() {
+}
+
+impl Listing<'_> {
+    fn offer(&mut self, path: PathBuf) {
+        if !inside_root(self.root, &path) {
+            return;
+        }
+        let Ok(relative) = path.strip_prefix(self.root) else {
+            return;
+        };
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        if readable_by_policy(self.root, self.policy, &path, &relative) {
+            self.found.push(path);
+        } else {
+            self.omitted += 1;
+        }
+    }
+
+    fn full(&self) -> bool {
+        self.found.len() >= self.limit
+    }
+}
+
+fn collect(listing: &mut Listing, base: &Path, segments: &[&str]) {
+    if listing.full() || segments.is_empty() {
         return;
     }
     let segment = segments[0];
@@ -217,24 +244,22 @@ fn collect(
             }
             let path = entry.path();
             if rest.is_empty() {
-                if inside_root(root, &path) {
-                    out.push(path);
-                }
+                listing.offer(path);
             } else if path.is_dir() {
-                collect(root, &path, rest, out, limit);
+                collect(listing, &path, rest);
             }
-            if out.len() >= limit {
+            if listing.full() {
                 return;
             }
         }
     } else {
         let next = base.join(segment);
         if rest.is_empty() {
-            if next.exists() && inside_root(root, &next) {
-                out.push(next);
+            if next.exists() {
+                listing.offer(next);
             }
         } else if next.is_dir() {
-            collect(root, &next, rest, out, limit);
+            collect(listing, &next, rest);
         }
     }
 }
