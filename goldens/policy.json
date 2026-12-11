@@ -52,6 +52,44 @@
           "read"
         ],
         "effect": "hard_deny",
+        "id": "read-credential-files",
+        "reason": "credential file",
+        "resources": [
+          ".git/config",
+          "*/.git/config",
+          ".netrc",
+          "*/.netrc",
+          "_netrc",
+          "*/_netrc",
+          ".npmrc",
+          "*/.npmrc",
+          ".pypirc",
+          "*/.pypirc",
+          ".pgpass",
+          "*/.pgpass",
+          ".git-credentials",
+          "*/.git-credentials",
+          "credentials.json",
+          "*/credentials.json",
+          ".aws/credentials",
+          ".ssh/*",
+          ".docker/config.json",
+          "*/.docker/config.json",
+          "*.p12",
+          "*.pfx",
+          "*.kdbx",
+          "*.keystore",
+          "*.jks",
+          "secrets.*",
+          "*/secrets.*"
+        ],
+        "risk": "critical"
+      },
+      {
+        "actions": [
+          "read"
+        ],
+        "effect": "hard_deny",
         "id": "read-agent-credentials",
         "reason": "agent credential store",
         "resources": [
@@ -168,7 +206,6 @@
           "git log*",
           "git show*",
           "git branch*",
-          "node corpus/validation/validate.mjs*",
           "panda validate*"
         ],
         "risk": "low"
@@ -194,7 +231,6 @@
         "reason": "history rewrite or remote deletion",
         "resources": [
           "git push *--force*",
-          "git push *-f*",
           "git push *--mirror*",
           "git push *--delete*"
         ],
@@ -344,6 +380,12 @@
         "id": "tool-panda-readonly",
         "reason": "",
         "resources": [
+          "workspace_info",
+          "validate",
+          "policy_check",
+          "study_list",
+          "study_show",
+          "session_note",
           "panda_workspace_info",
           "panda_validate",
           "panda_policy_check",
@@ -360,6 +402,18 @@
         "effect": "allow",
         "id": "question-allow",
         "reason": "",
+        "resources": [
+          "*"
+        ],
+        "risk": "low"
+      },
+      {
+        "actions": [
+          "validate"
+        ],
+        "effect": "allow",
+        "id": "validate-default",
+        "reason": "runs the workspace validator, which the agent cannot write",
         "resources": [
           "*"
         ],

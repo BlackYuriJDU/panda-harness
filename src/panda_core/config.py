@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from panda_core.errors import ConfigError
+from panda_core.safe_read import read_workspace_file
 from panda_core.version import __version__
 
 DEFAULT_MODEL = "opencode-go/deepseek-v4.1-flash"
@@ -27,6 +28,7 @@ LEGACY_PROVIDER = "opencode"
 GO_BASE_SUFFIX = "/inference/go"
 DEFAULT_API_KEY_ENV = "OPENCODE_API_KEY"
 TRUSTED_PROVIDER_HOST = "opencode.ai"
+_NODE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
 DEFAULT_CONTEXT_WINDOW = 131_072
 DEFAULT_MAX_OUTPUT_TOKENS = 8_192
 DEFAULT_VALIDATOR = "corpus/validation/validate.mjs"
@@ -316,6 +318,17 @@ class PandaConfig(BaseModel):
     def _relative_inside_workspace(cls, value: str) -> str:
         return _relative_posix_path(value)
 
+    @field_validator("node")
+    @classmethod
+    def _node_is_a_plain_command_name(cls, value: str) -> str:
+        # A path would let the corpus pick the binary Panda executes (TRUST-002).
+        if not _NODE_NAME_RE.match(value):
+            raise ValueError(
+                "node must be a plain command name resolved through PATH "
+                "(no path separators, drive letters, spaces or options)"
+            )
+        return value
+
     def to_jsonable(self) -> dict:
         return self.model_dump(mode="json")
 
@@ -380,7 +393,7 @@ def _enforce_provider_boundary(settings: ProviderSettings, path: Path) -> None:
 
 def load_config(path: Path) -> PandaConfig:
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(read_workspace_file(path.parent.parent, path))
     except OSError as exc:
         raise ConfigError(f"cannot read config: {path}", hint="run `panda init`") from exc
     except json.JSONDecodeError as exc:

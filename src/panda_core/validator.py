@@ -6,7 +6,9 @@ validator, parses its JSON contract, and maps the result to stable exit codes.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -15,6 +17,7 @@ from typing import Any
 
 from panda_core.errors import ConfigError, DependencyError, ExecutionTimeout, ProtocolError
 from panda_core.process import run_command, split_command
+from panda_core.safe_read import ensure_plain_path
 from panda_core.version import __version__
 
 CHECK_NAMES = (
@@ -108,6 +111,23 @@ class ValidationReport:
         }
 
 
+def validator_sha256(root: Path, script: Path) -> str | None:
+    """SHA-256 of the validator the ledger should name, or None if unreadable."""
+
+    try:
+        path = ensure_plain_path(root, script)
+        # A FIFO or device would block the event loop on open; hash files only.
+        if not path.is_file():
+            return None
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except (OSError, ConfigError):
+        return None
+
+
 class Validator:
     def __init__(
         self,
@@ -156,6 +176,11 @@ class Validator:
         return self._node_version
 
     def run(self, *, release: bool = False) -> ValidationReport:
+        script = Path(os.path.abspath(self.script))
+        if script.is_relative_to(self.root):
+            # Executing a workspace-named script through a symlink would run
+            # code the corpus points at, wherever it lives (TRUST-005).
+            ensure_plain_path(self.root, script)
         if not self.script.is_file():
             raise ConfigError(
                 f"validator not found: {self.script}",

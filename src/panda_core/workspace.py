@@ -22,7 +22,7 @@ from panda_core.config import (
     load_config,
 )
 from panda_core.errors import ConfigError
-from panda_core.process import command_version
+from panda_core.process import command_version, parse_version
 
 CONFIG_DIR = ".panda"
 CONFIG_FILE = "config.json"
@@ -266,14 +266,40 @@ class Workspace:
                 dirty = True
         return {"repo": True, "commit": commit, "branch": branch, "dirty": dirty}
 
-    def tool_versions(self) -> dict:
+    def tool_versions(self, *, probe: bool = True) -> dict:
+        """Tool versions for diagnostics.
+
+        With `probe=False` nothing is executed: the node version comes from the
+        user-scoped cache or is `None`. Read-only commands (`status`, session
+        metadata) use this so that opening a corpus never runs a binary
+        (TRUST-002); `doctor` and `validate` are where node runs.
+        """
+
         return {
             "python": platform.python_version(),
             "platform": platform.platform(),
-            "node": self._cached_node_version(),
+            "node": self._cached_node_version(probe=probe),
         }
 
-    def _cached_node_version(self) -> str | None:
+    def record_node_version(self, text: str) -> None:
+        """Store a node version that `doctor` has just measured.
+
+        Read-only commands report it without ever running the binary.
+        """
+
+        parsed = parse_version(text)
+        if parsed is None:
+            return
+        cache_path = home_workspace_path().parent / "cache" / "tool-versions.json"
+        entry = {
+            "command": self.config.node,
+            "version": ".".join(str(part) for part in parsed),
+            "checked_at": int(time.time()),
+        }
+        with contextlib.suppress(OSError):
+            atomic_write_json(cache_path, {"node": entry})
+
+    def _cached_node_version(self, *, probe: bool = True) -> str | None:
         """Avoid spawning node on every boot; refresh at most once a week."""
 
         command = self.config.node
@@ -292,6 +318,8 @@ class Workspace:
         ):
             version = entry.get("version")
             return version if isinstance(version, str) else None
+        if not probe:
+            return None
         version = command_version(command, timeout=1.5)
         with contextlib.suppress(OSError):
             atomic_write_json(
@@ -311,7 +339,7 @@ class Workspace:
             "sessions": str(self.sessions_dir),
             "opencode_config": str(self.opencode_config_path),
             "git": self.git_state(),
-            "tools": self.tool_versions(),
+            "tools": self.tool_versions(probe=False),
         }
 
 

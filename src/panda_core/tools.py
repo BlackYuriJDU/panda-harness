@@ -23,14 +23,15 @@ from typing import Any
 
 from panda_core.atomic import atomic_write_text
 from panda_core.context_map import suggest
-from panda_core.errors import PandaError
+from panda_core.errors import ConfigError, PandaError
 from panda_core.mcp_client import StdioMCPClient
 from panda_core.policy import Decision, PolicyEngine
 from panda_core.process import run_command
 from panda_core.provider import status_snapshot
 from panda_core.registry import find_study, load_registry, load_study_card, parse_frontmatter
+from panda_core.safe_read import ensure_plain_path
 from panda_core.session import SessionLog
-from panda_core.validator import Validator
+from panda_core.validator import Validator, validator_sha256
 from panda_core.workspace import Workspace
 
 IGNORED_DIRS = {
@@ -266,8 +267,11 @@ async def _authorize(
     resource: str,
     preview: str = "",
     preview_kind: str = "none",
+    argv: Sequence[str] | None = None,
 ) -> tuple[Decision | None, ToolResult | None]:
-    decision = ctx.policy.decide(action, resource)
+    decision = (
+        ctx.policy.decide_shell(argv) if argv is not None else ctx.policy.decide(action, resource)
+    )
     if decision.effect == "allow":
         return decision, None
     if decision.effect in {"deny", "hard_deny"}:
@@ -466,7 +470,19 @@ def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
         os.fsync(handle.fileno())
 
 
-def _iter_files(root: Path, pattern: str, limit: int) -> list[Path]:
+def _iter_files(
+    root: Path,
+    pattern: str,
+    limit: int,
+    accept: Callable[[Path], bool] | None = None,
+    refused: list[Path] | None = None,
+) -> list[Path]:
+    """Matching paths inside the workspace, at most `limit` of them.
+
+    With `accept`, a refused candidate is recorded in `refused` and does not take
+    one of the `limit` slots, so denied files cannot crowd out readable ones.
+    """
+
     if Path(pattern).is_absolute() or ".." in Path(pattern).parts:
         raise ToolInputError("pattern must be relative and stay inside the workspace")
     found: list[Path] = []
@@ -477,10 +493,30 @@ def _iter_files(root: Path, pattern: str, limit: int) -> list[Path]:
             continue
         if any(part in IGNORED_DIRS for part in relative.parts):
             continue
+        if accept is not None and not accept(candidate):
+            if refused is not None:
+                refused.append(candidate)
+            continue
         found.append(candidate)
         if len(found) >= limit:
             break
     return found
+
+
+def _readable_by_policy(ctx: ToolContext, root: Path, candidate: Path) -> bool:
+    """True when `read` is plainly allowed for this file, under both its names.
+
+    Search tools authorize the workspace once, so each hit is checked here with
+    the same rule `read_file` uses. A symlink is judged by its target as well as
+    its own name. `ask` counts as not readable: a search never prompts per file.
+    """
+
+    names = {candidate.relative_to(root).as_posix()}
+    try:
+        names.add(candidate.resolve().relative_to(root.resolve()).as_posix())
+    except (OSError, ValueError):
+        return False
+    return all(ctx.policy.decide("read", name).effect == "allow" for name in names)
 
 
 class ToolRegistry:
@@ -578,7 +614,10 @@ class ToolRegistry:
         except ToolInputError as exc:
             return _fail(name, str(exc), data={"code": "invalid_input"})
         except PandaError as exc:
-            return _fail(name, exc.message, data={"code": exc.code, **(exc.details or {})})
+            extra = {"hint": exc.hint} if exc.hint else {}
+            return _fail(
+                name, exc.message, data={"code": exc.code, **(exc.details or {}), **extra}
+            )
         except OSError as exc:
             return _fail(name, f"filesystem error: {exc.strerror or exc}")
         except (ValueError, TypeError) as exc:
@@ -805,16 +844,26 @@ class ToolRegistry:
         )
         if blocked:
             return blocked
-        found = _iter_files(self.ctx.workspace.root, pattern, limit)
+        root = self.ctx.workspace.root
+        refused: list[Path] = []
+        found = _iter_files(
+            root,
+            pattern,
+            limit,
+            accept=lambda candidate: _readable_by_policy(self.ctx, root, candidate),
+            refused=refused,
+        )
         entries: list[str] = []
+        omitted = len(refused)
         for candidate in found:
-            relative = candidate.relative_to(self.ctx.workspace.root.resolve()).as_posix()
+            relative = candidate.relative_to(root.resolve()).as_posix()
             entries.append(relative + ("/" if candidate.is_dir() else ""))
         return _ok(
             "list_files",
             {
                 "pattern": pattern,
                 "count": len(entries),
+                "omitted_by_policy": omitted,
                 "entries": entries,
                 "rule": decision.rule_id if decision else None,
             },
@@ -844,10 +893,10 @@ class ToolRegistry:
         for candidate in _iter_files(self.ctx.workspace.root, glob, 5_000):
             if not candidate.is_file() or candidate.stat().st_size > MAX_READ_BYTES:
                 continue
-            relative_path = candidate.relative_to(root).as_posix()
-            # A file the read policy would refuse must never be scanned, or grep
-            # becomes a read bypass for secret paths and session ledgers.
-            if self.ctx.policy.decide("read", relative_path).effect != "allow":
+            # A file the read policy would refuse, under its own name or its
+            # symlink target, must never be scanned, or grep becomes a read
+            # bypass for secret paths and session ledgers.
+            if not _readable_by_policy(self.ctx, root, candidate):
                 files_skipped += 1
                 continue
             files_scanned += 1
@@ -858,7 +907,7 @@ class ToolRegistry:
             if b"\x00" in raw[:2048]:
                 continue
             text = raw.decode("utf-8", "replace")
-            relative = relative_path
+            relative = candidate.relative_to(root).as_posix()
             for number, line in enumerate(text.splitlines(), start=1):
                 if regex.search(line):
                     matches.append(f"{relative}:{number}: {line[:300]}")
@@ -874,6 +923,7 @@ class ToolRegistry:
                 "glob": glob,
                 "files_scanned": files_scanned,
                 "files_skipped": files_skipped,
+                "omitted_by_policy": files_skipped,
                 "count": len(matches),
                 "matches": matches,
                 "truncated": truncated,
@@ -913,8 +963,19 @@ class ToolRegistry:
 
     async def _study_show(self, args: dict[str, Any]) -> ToolResult:
         study_id = _string_arg(args, "study_id")
-        study = find_study(self.ctx.workspace.root, study_id)
-        card = load_study_card(study)
+        root = self.ctx.workspace.root
+        study = find_study(root, study_id)
+        if study.path:
+            try:
+                relative = Path(study.path).relative_to(root).as_posix()
+            except ValueError:
+                raise ToolInputError("study card is outside the workspace") from None
+            _, blocked = await _authorize(
+                self.ctx, tool="study_show", action="read", resource=relative
+            )
+            if blocked:
+                return blocked
+        card = load_study_card(study, root)
         payload = study.to_dict()
         payload["frontmatter"] = card["frontmatter"]
         payload["body"] = _cap(card["body"], 8_000)
@@ -923,6 +984,14 @@ class ToolRegistry:
     async def _validate(self, args: dict[str, Any]) -> ToolResult:
         release = bool(args.get("release", False))
         workspace = self.ctx.workspace
+        _, blocked = await _authorize(
+            self.ctx, tool="validate", action="validate", resource=workspace.config.validator
+        )
+        if blocked:
+            return blocked
+        validator_hash = await asyncio.to_thread(
+            validator_sha256, workspace.root, workspace.validator_path
+        )
         report = await asyncio.to_thread(
             lambda: Validator(
                 workspace.root,
@@ -933,6 +1002,7 @@ class ToolRegistry:
             ).run(release=release)
         )
         payload = report.to_dict()
+        payload["validator_sha256"] = validator_hash
         return ToolResult(
             ok=report.ok,
             content=_json({"ok": report.ok, "tool": "validate", **payload}),
@@ -945,6 +1015,11 @@ class ToolRegistry:
         workspace = self.ctx.workspace
         if not workspace.config.auto_validate or not workspace.validator_path.is_file():
             return None
+        # Automatic validation obeys the same policy as the validate tool: a
+        # workspace that denies `validate` never runs the validator after a write.
+        decision = self.ctx.policy.decide("validate", workspace.config.validator)
+        if decision.effect != "allow":
+            return {"skipped": True, "reason": f"validate is {decision.effect} by policy"}
         report = await asyncio.to_thread(
             lambda: Validator(
                 workspace.root,
@@ -1124,6 +1199,7 @@ class ToolRegistry:
             resource=command_text,
             preview=command_text,
             preview_kind="command",
+            argv=argv,
         )
         if blocked:
             return blocked
@@ -1205,7 +1281,14 @@ class ToolRegistry:
         if not directory.is_dir():
             raise ToolInputError("claims directory not found: corpus/claims")
         records: list[dict[str, Any]] = []
+        root = self.ctx.workspace.root
         for path in sorted(directory.glob("*.md")):
+            try:
+                ensure_plain_path(root, path)
+            except ConfigError:
+                continue  # a link (SEC-011)
+            if not _readable_by_policy(self.ctx, root, path):
+                continue
             text = path.read_text(encoding="utf-8", errors="replace")
             try:
                 frontmatter, body = parse_frontmatter(text)

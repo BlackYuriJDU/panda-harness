@@ -10,13 +10,17 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import os
 import shlex
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
 from panda_core.atomic import atomic_write_json
 from panda_core.errors import ConfigError, PolicyDenied
+from panda_core.safe_read import read_workspace_file
+from panda_core.shell_policy import SEVERITY, ShellVerdict, classify_shell
 
 Effect = Literal["allow", "deny", "ask", "hard_deny"]
 Risk = Literal["low", "medium", "high", "critical"]
@@ -119,6 +123,20 @@ def _rule(
     )
 
 
+# Applied beneath every workspace policy, so a policy written before the `validate`
+# action existed keeps working; a workspace rule for the action overrides it.
+_BASELINE_RULES = (
+    _rule(
+        "validate-default",
+        ["validate"],
+        ["*"],
+        "allow",
+        "low",
+        "runs the workspace validator, which the agent cannot write",
+    ),
+)
+
+
 def default_policy() -> Policy:
     """The v0.1 policy envelope for a DCJ-like evidence corpus."""
 
@@ -140,6 +158,21 @@ def default_policy() -> Policy:
             "hard_deny",
             "critical",
             "private key or cloud credential",
+        ),
+        _rule(
+            "read-credential-files",
+            ["read"],
+            [
+                ".git/config", "*/.git/config", ".netrc", "*/.netrc", "_netrc", "*/_netrc",
+                ".npmrc", "*/.npmrc", ".pypirc", "*/.pypirc", ".pgpass", "*/.pgpass",
+                ".git-credentials", "*/.git-credentials", "credentials.json",
+                "*/credentials.json", ".aws/credentials", ".ssh/*", ".docker/config.json",
+                "*/.docker/config.json", "*.p12", "*.pfx", "*.kdbx", "*.keystore", "*.jks",
+                "secrets.*", "*/secrets.*",
+            ],
+            "hard_deny",
+            "critical",
+            "credential file",
         ),
         _rule(
             "read-agent-credentials",
@@ -189,7 +222,6 @@ def default_policy() -> Policy:
                 "git log*",
                 "git show*",
                 "git branch*",
-                "node corpus/validation/validate.mjs*",
                 "panda validate*",
             ],
             "allow",
@@ -201,7 +233,6 @@ def default_policy() -> Policy:
             ["shell"],
             [
                 "git push *--force*",
-                "git push *-f*",
                 "git push *--mirror*",
                 "git push *--delete*",
             ],
@@ -250,12 +281,20 @@ def default_policy() -> Policy:
             "v0.1 never publishes; use the release workflow with human approval",
         ),
         _rule("spend-default-ask", ["spend"], ["*"], "ask", "critical"),
-        # MCP tool calls. The server enforces path-level policy for its tools.
+        # MCP tool calls. `validate` and `study_show` also pass through the registry
+        # policy (validate / read); the other exposed tools only describe state.
+        # FastMCP registers the plain names, so both spellings are listed.
         _rule("tool-default-ask", ["tool"], ["*"], "ask", "medium"),
         _rule(
             "tool-panda-readonly",
             ["tool"],
             [
+                "workspace_info",
+                "validate",
+                "policy_check",
+                "study_list",
+                "study_show",
+                "session_note",
                 "panda_workspace_info",
                 "panda_validate",
                 "panda_policy_check",
@@ -266,10 +305,40 @@ def default_policy() -> Policy:
             "allow",
         ),
         _rule("question-allow", ["question"], ["*"], "allow"),
+        _BASELINE_RULES[0],
         # Anything not named above is an explicit decision.
         _rule("external-default-ask", ["external_read", "external_write"], ["*"], "ask", "high"),
     )
     return Policy(rules=rules, default="ask")
+
+
+_EFFECTS = frozenset({"allow", "ask", "deny", "hard_deny"})
+
+_CONTROL_PLANE_RULE = _rule(
+    "floor-control-plane",
+    ["write", "edit"],
+    [".panda/*", "corpus/validation/*"],
+    "hard_deny",
+    "critical",
+    "control plane: policy, config, ledger and validator are not agent-writable",
+)
+
+
+def policy_floor() -> tuple[PolicyRule, ...]:
+    """Hard denies that no workspace policy can remove (TRUST-003).
+
+    `.panda/policy.json` travels with the corpus, so a hostile one could allow
+    everything. The floor is every `hard_deny` of the built-in policy plus the
+    control plane, and is evaluated beside the workspace rules: `hard_deny`
+    always wins, so the workspace can only tighten.
+    """
+
+    built_in = tuple(rule for rule in default_policy().rules if rule.effect == "hard_deny")
+    return (*built_in, _CONTROL_PLANE_RULE)
+
+
+# Larger than any real policy; refused explicitly rather than parsed as a prefix.
+MAX_POLICY_BYTES = 1_000_000
 
 
 def load_policy(path: Path) -> Policy:
@@ -279,7 +348,18 @@ def load_policy(path: Path) -> Policy:
             hint="run `panda init` to generate the default policy",
         )
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        size = path.stat().st_size
+    except OSError as exc:
+        raise ConfigError(f"cannot read policy: {path}") from exc
+    if size > MAX_POLICY_BYTES:
+        raise ConfigError(
+            f"policy file is larger than {MAX_POLICY_BYTES} bytes: {path}",
+            hint="a policy is a short list of rules; trim the file",
+        )
+    try:
+        raw = json.loads(
+            read_workspace_file(path.parent.parent, path, max_bytes=MAX_POLICY_BYTES + 1)
+        )
     except json.JSONDecodeError as exc:
         raise ConfigError(f"invalid policy JSON in {path}: {exc.msg}") from exc
     try:
@@ -289,8 +369,18 @@ def load_policy(path: Path) -> Policy:
         default = raw.get("default", "ask")
         if default not in {"allow", "deny", "ask"}:
             raise ConfigError(f"invalid policy default: {default}")
+        if default == "allow":
+            raise ConfigError(
+                f"policy default 'allow' is not accepted from a workspace file: {path}",
+                hint="use 'ask' or 'deny'; a workspace may only tighten the policy",
+            )
         rules: list[PolicyRule] = []
         for index, item in enumerate(raw.get("rules", [])):
+            if item.get("effect") not in _EFFECTS:
+                raise ConfigError(
+                    f"policy rule {index} has an invalid effect: {item.get('effect')!r}",
+                    hint=f"use one of {', '.join(sorted(_EFFECTS))}",
+                )
             rules.append(
                 PolicyRule(
                     id=str(item["id"]),
@@ -430,11 +520,66 @@ class PolicyEngine:
     def __init__(self, policy: Policy, *, root: Path | None = None):
         self.policy = policy
         self.root = root
+        self._floor = policy_floor()
 
     def matching_rules(self, action: str, resource: str) -> list[PolicyRule]:
-        return [rule for rule in self.policy.rules if rule.matches(action, resource)]
+        matched: list[PolicyRule] = []
+        # The policy's own rules keep their order and repeats, because the last
+        # match wins. Only the injected baseline and floor copies are skipped when
+        # an identical rule is already listed (the built-in policy contains them).
+        for rule in _BASELINE_RULES:
+            if rule.matches(action, resource) and rule not in matched:
+                matched.append(rule)
+        for rule in self.policy.rules:
+            if rule.matches(action, resource):
+                matched.append(rule)
+        for rule in self._floor:
+            if rule.matches(action, resource) and rule not in matched:
+                matched.append(rule)
+        return matched
 
     def decide(self, action: str, resource: str) -> Decision:
+        if action == "shell":
+            try:
+                argv = shlex.split(resource, posix=os.name != "nt")
+            except ValueError:
+                argv = resource.split()
+            return self.decide_shell(argv, text=resource)
+        return self._decide_rules(action, resource)
+
+    def decide_shell(self, argv: Sequence[str], *, text: str | None = None) -> Decision:
+        """Decide a command from its argv: rules first, then the token classifier.
+
+        The classifier can only escalate (SEC-001, SEC-007), so a workspace policy
+        can tighten the result but never loosen it.
+        """
+
+        base = self._decide_rules("shell", text if text is not None else " ".join(argv))
+        verdict = classify_shell(argv)
+        if verdict is None:
+            return base
+        worst = verdict
+        for path in verdict.read_paths:
+            read = self._decide_rules("read", path)
+            if read.effect != "allow":
+                worst = max(
+                    (worst, ShellVerdict(read.effect, read.risk, f"reads {path}: {read.reason}",
+                                         read.rule_id or "shell-git-read")),
+                    key=lambda item: SEVERITY[item.effect],
+                )
+        if SEVERITY[worst.effect] <= SEVERITY[base.effect]:
+            return base
+        return Decision(
+            action="shell",
+            resource=base.resource,
+            effect=worst.effect,  # type: ignore[arg-type]
+            risk=worst.risk,  # type: ignore[arg-type]
+            rule_id=worst.rule_id,
+            reason=worst.reason,
+            matched_rules=(*base.matched_rules, worst.rule_id),
+        )
+
+    def _decide_rules(self, action: str, resource: str) -> Decision:
         normalized = resource.replace("\\", "/")
         match_resource = normalized
         structured: tuple[str, str] | None = None

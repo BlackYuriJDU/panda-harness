@@ -112,7 +112,7 @@ def _session_metadata(workspace: Workspace) -> dict[str, Any]:
         "cwd": str(Path.cwd()),
         "panda_version": __version__,
         "git": workspace.git_state(),
-        "tools": workspace.tool_versions(),
+        "tools": workspace.tool_versions(probe=False),
         "env_names": env_names,
     }
 
@@ -1243,7 +1243,7 @@ def study_show(
 
     workspace = _load_workspace(root)
     study = find_study(workspace.root, study_id)
-    card = load_study_card(study)
+    card = load_study_card(study, workspace.root)
     if json_output:
         payload = study.to_dict()
         payload["frontmatter"] = card["frontmatter"]

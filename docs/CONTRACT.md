@@ -98,6 +98,19 @@ enabled legacy export both produce a warning line.
 
 `.panda/config.json` is validated with Pydantic (`extra="forbid"`). Defaults:
 
+**Read-only commands run nothing.** `panda status` and the session metadata
+never execute the configured `node`; the Node.js version is reported from the
+user-scoped cache or as unknown. Node runs only for `panda doctor`,
+`panda validate`, and the validator tools.
+
+**Symbolic links.** The files the workspace names -- `.panda/config.json`,
+`.panda/policy.json`, the instructions file, and the validator script -- must be
+regular files reached through regular directories. A symbolic link anywhere
+below the workspace root is refused with exit `2` (`config_error`); nothing is
+read or executed through it. Instructions are redacted before they enter the
+system prompt. On Windows the `lstat` walk applies but `O_NOFOLLOW` does not
+exist; junction handling there is not verified.
+
 **Workspace trust boundary.** `.panda/config.json` is meant to be committed, so a
 corpus received from a third party controls it. When the file is loaded, only the
 official provider is accepted: `provider.base_url` must be `https` on
@@ -133,7 +146,7 @@ files only.
 | `provider.prompt_cache` | `false` |
 | `provider.retry_partial` | `false` |
 | `validator` | `corpus/validation/validate.mjs` |
-| `node` | `node` |
+| `node` | `node` (a plain command name resolved through `PATH`; paths, drive letters, spaces and options are refused) |
 | `node_min_major` | `20` |
 | `timeouts.validate_seconds` | `180` |
 | `timeouts.run_seconds` | `null` (no limit) |
@@ -409,7 +422,13 @@ Effects:
 - `deny` — blocked.
 - `hard_deny` — blocked even with `--approve`.
 
-Hard denies include secret paths (`.env`, `*.pem`, `*.key`, `.ssh/`, etc.),
+A rule whose `effect` is not one of these four is a configuration error (exit `2`);
+it is never downgraded to `ask`.
+
+Hard denies include secret paths (`.env`, `*.pem`, `*.key`, `.ssh/`, and credential
+files such as `.git/config`, `.netrc`, `.npmrc`, `.pypirc`, `.git-credentials`,
+`credentials.json`, `.aws/credentials`, `.docker/config.json`, `*.p12`, `*.pfx`,
+`*.kdbx`, `*.keystore` and `secrets.*`, at the root and nested),
 force-push, history rewrites, recursive deletion, and release publishing.
 
 An `ask` becomes an approval request with a single decision:
@@ -417,6 +436,27 @@ An `ask` becomes an approval request with a single decision:
 and no global allow. In `panda run` without `--auto`, an `ask` is denied and the
 tool returns a blocked result, not an exception loop. Every request and decision
 is written to the ledger as `approval.request` / `approval.decision`.
+
+**Shell commands are classified by argv tokens, not by text.** After the rules,
+the engine reads the command's tokens and can only escalate the result
+(`allow` < `ask` < `deny` < `hard_deny`). Options are normalised first (`git -C`,
+`-c`, `--git-dir`, `--no-pager`, `env`/`sudo` wrappers, `./git`, `GIT.EXE`,
+abbreviated long options). `hard_deny`: `git push` with `--force`/`-f`/`--mirror`/
+`--delete`/`+refspec`/`:refspec`, `git reset --hard`, `git clean -f`,
+`git branch -D/-d/--delete`, `rm` with a recursive flag in any form, `find -delete`.
+`deny`: `--output`, `--no-index`, `--ext-diff`. `allow`: `git status/diff/log/show`
+and `git branch --list` with a closed set of flags and no `rev:path`, absolute or
+`..` token. A path given to a read-only git command must pass the `read` rules, so
+`git diff -- .env` is refused. Anything else on `git` needs an approval, and a plain
+`git push origin fix-foo` is `ask`, no longer `hard_deny`. `node
+corpus/validation/validate.mjs` is no longer pre-approved: use the `validate` tool.
+
+**Built-in floor.** `.panda/policy.json` is workspace data and may be hostile, so
+the engine always adds a floor of `hard_deny` rules after loading it: every
+`hard_deny` of the built-in policy (secret and credential reads, force-push and
+history rewrites, destructive shell, release publishing) plus writes and edits
+under `.panda/` and `corpus/validation/`. A workspace policy can only tighten
+the result. `default: "allow"` is refused with exit `2`; use `ask` or `deny`.
 
 `panda policy check` exits `0` only for `allow`; every other effect exits `5`.
 Path resources are resolved before matching, so `corpus/../README.md` normalizes
@@ -445,6 +485,15 @@ keeps task text out of every record.
 `panda session verify` exits `1` if any session fails verification.
 
 ## 10. MCP export (optional)
+
+**Policy on MCP tools.** `validate` and `study_show` run through the same tool
+registry and policy as the agent: `validate` is authorized under the `validate`
+action (allowed by default, restrictable by a workspace rule) and records the
+validator's SHA-256 (`validator_sha256`) in its result and in the `validate.result`
+ledger event; `study_show` is authorized under `read` for the card path. The MCP
+server has no approver, so an `ask` is denied, as in `panda run` without `--auto`.
+The `tool` policy rules list the plain names FastMCP registers (`validate`, ...)
+and the `panda_` spellings.
 
 MCP is not part of the Panda agent loop. It exists so other clients can reuse the
 read-only surface.
