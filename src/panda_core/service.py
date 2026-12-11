@@ -139,7 +139,10 @@ class PandaService:
             )
         if "error" in data:
             error_class = _ERROR_CLASSES.get(str(data.get("code")), PandaError)
-            raise error_class(str(data["error"]))
+            details = {k: v for k, v in data.items() if k not in {"ok", "tool", "error", "hint"}}
+            raise error_class(
+                str(data["error"]), hint=data.get("hint") or None, details=details or None
+            )
         return data
 
     @property
