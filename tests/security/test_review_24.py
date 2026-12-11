@@ -262,7 +262,7 @@ def test_the_cli_refuses_trust_when_the_file_changes_during_review(workspace, mo
     command = ["policy", "trust", "--root", str(workspace.root), "--yes", "--json"]
     result = CliRunner().invoke(app, command)
     assert result.exit_code == 2, result.output
-    assert "changed after it was shown" in result.output
+    assert "changed after it was shown" in " ".join(result.output.split())
     assert not trust.is_trusted(workspace.root, workspace.policy_path)
 
 

@@ -551,16 +551,22 @@ class SessionLog:
         with open(self.path, "rb") as handle:
             handle.seek(size - window)
             chunk = handle.read()
-        body = chunk.rstrip(b"\n")
+        body = chunk.rstrip(b"\r\n")
         cut = body.rfind(b"\n")
         if cut < 0:
             raise SessionIntegrityError(f"cannot find the last event of {self.path}")
         offset = size - window + cut + 1
-        line = chunk[cut + 1 :]
-        flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+        line = chunk[cut + 1 :].rstrip(b"\r\n") + b"\n"
+        flags = (
+            os.O_APPEND
+            | os.O_CREAT
+            | os.O_WRONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
         fd = os.open(self.set_aside_path, flags, 0o600)
         try:
-            os.write(fd, line if line.endswith(b"\n") else line + b"\n")
+            os.write(fd, line)
             os.fsync(fd)
         finally:
             os.close(fd)

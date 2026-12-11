@@ -472,8 +472,10 @@ def test_tree_hash_does_not_trust_the_cache_without_a_change_time(
     first = treehash.tree_hash(workspace.root, cache).digest
     # A stale entry that matches the stat identity exactly, as on Windows, where
     # st_ctime is the creation time and a rewrite leaves the identity unchanged.
-    key = str(path)
-    cache[key] = (*cache[key][:4], "0" * 64)
+    # Built from the stat identity, since an untrusted cache is never filled.
+    info = path.stat()
+    identity = (info.st_ctime_ns, info.st_mtime_ns, info.st_size, info.st_ino)
+    cache[str(path)] = (*identity, "0" * 64)
     monkeypatch.setattr(treehash, "_CACHE_TRUSTED", False)
     assert treehash.tree_hash(workspace.root, cache).digest == first
 
