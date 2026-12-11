@@ -9,7 +9,6 @@ withdraws it.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from datetime import UTC, datetime
@@ -18,10 +17,8 @@ from typing import Any
 
 from panda_core.atomic import atomic_write_json, file_lock
 from panda_core.errors import ConfigError
-from panda_core.safe_read import read_workspace_file
 
 TRUST_ENV = "PANDA_TRUST_FILE"
-_MAX_POLICY_BYTES = 1_000_000
 
 
 class PolicyChangedError(ConfigError):
@@ -40,13 +37,19 @@ def trust_path() -> Path:
 
 
 def policy_sha256(root: Path, policy_path: Path) -> str | None:
-    """SHA-256 of the policy file as Panda reads it, or None if it cannot be read."""
+    """SHA-256 of the policy file as Panda loads it, or None if it cannot be loaded.
+
+    The loader's own snapshot is hashed, so a file over the size limit or one that
+    does not parse is never trusted, and a trusted digest is always one an engine
+    can enforce.
+    """
+
+    from panda_core.policy import load_policy
 
     try:
-        text = read_workspace_file(root, policy_path, max_bytes=_MAX_POLICY_BYTES)
+        return load_policy(policy_path).source_sha256
     except Exception:  # noqa: BLE001 - an unreadable file is never trusted
         return None
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _key(root: Path) -> str:

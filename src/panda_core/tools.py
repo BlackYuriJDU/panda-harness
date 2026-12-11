@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from panda_core import gitsafe
-from panda_core.atomic import atomic_write_bytes, atomic_write_text
+from panda_core.atomic import atomic_write_bytes, atomic_write_text, file_lock
 from panda_core.context_map import suggest
 from panda_core.errors import ConfigError, PandaError
 from panda_core.mcp_client import StdioMCPClient
@@ -443,9 +443,14 @@ def _schema_problem(schema: dict[str, Any], args: dict[str, Any]) -> str | None:
     error = errors[0]
     where = ".".join(str(part) for part in error.path) or "arguments"
     if error.validator == "additionalProperties":
-        unknown = sorted(set(args) - set(strict.get("properties", {})))
-        allowed = ", ".join(strict["properties"])
-        return f"unknown argument(s) {', '.join(unknown)}; allowed: {allowed}"
+        # The failing (possibly nested) object and its own schema; `properties` may
+        # be absent, which allows no named keys at all.
+        known = error.schema.get("properties") or {}
+        instance = error.instance if isinstance(error.instance, dict) else {}
+        unknown = sorted(set(instance) - set(known))
+        allowed = ", ".join(known) or "none"
+        prefix = "" if where == "arguments" else f"{where}: "
+        return f"{prefix}unknown argument(s) {', '.join(unknown)}; allowed: {allowed}"
     if error.validator == "required":
         return f"missing required argument: {error.message.split(chr(39))[1]}"
     expected = error.schema.get("type") or error.schema.get("enum") or error.validator
@@ -484,7 +489,14 @@ def _bounded(result: ToolResult, limit: int) -> ToolResult:
 
     # The notice counts against the budget: the omitted count never has more
     # digits than `size`, so reserving the longest notice keeps the result in it.
-    keep = max(0, limit - len(note(size)))
+    if len(note(size)) > limit:
+        # A budget smaller than the notice gets as much of a short one as fits.
+        short = f"[result truncated: {size} characters]"[:limit]
+        data = {**result.data, "result_truncated": True, "result_chars": size}
+        return ToolResult(
+            ok=result.ok, content=short, data=data, blocked=result.blocked, images=result.images
+        )
+    keep = limit - len(note(size))
     data = {**result.data, "result_truncated": True, "result_chars": size}
     return ToolResult(
         ok=result.ok,
@@ -1952,13 +1964,16 @@ class ToolRegistry:
         )
         if blocked:
             return blocked
-        existing = _read_jsonl(path) if path.is_file() else []
-        if any(
-            _record_id(item, ("evidence_id", "id", "evidenceId")) == evidence_id
-            for item in existing
-        ):
-            raise ToolInputError(f"evidence already exists: {evidence_id}")
-        _append_jsonl(path, record)
+        # One writer at a time: the duplicate check, the size check and the append
+        # must see the same file, or two adds can pass both and overshoot.
+        with file_lock(self._registry_lock("evidence")):
+            existing = _read_jsonl(path) if path.is_file() else []
+            if any(
+                _record_id(item, ("evidence_id", "id", "evidenceId")) == evidence_id
+                for item in existing
+            ):
+                raise ToolInputError(f"evidence already exists: {evidence_id}")
+            _append_jsonl(path, record)
         written = [
             item
             for item in _read_jsonl(path)
@@ -2094,6 +2109,16 @@ class ToolRegistry:
         )
         if blocked:
             return blocked
+        with file_lock(self._registry_lock("numbers")):
+            self._number_write(path, record, number_id)
+        return await self._number_added(path, relative, record, number_id)
+
+    def _registry_lock(self, name: str) -> Path:
+        """A lock outside corpus/, so it is not part of the corpus hash."""
+
+        return self.ctx.workspace.config_dir / "locks" / f"{name}.lock"
+
+    def _number_write(self, path: Path, record: dict[str, Any], number_id: str) -> None:
         existing = _numbers_records(path) if path.is_file() else []
         if any(
             _record_id(item, ("number_id", "id", "number")) == number_id for item in existing
@@ -2120,17 +2145,23 @@ class ToolRegistry:
         text = json.dumps(raw, indent=2, ensure_ascii=False) + "\n"
         _check_registry_size(path, len(text.encode("utf-8")))
         atomic_write_text(path, text, mode=0o644)
+
+    async def _number_added(
+        self, path: Path, relative: str, record: dict[str, Any], number_id: str
+    ) -> ToolResult:
         written = {
             _record_id(item, ("number_id", "id", "number")): item
             for item in _numbers_records(path)
         }
-        if number_id not in written or str(written[number_id].get("value")) != str(value):
+        expected = str(record.get("value"))
+        if number_id not in written or str(written[number_id].get("value")) != expected:
             return _fail("number_add", "post-write verification failed")
         payload = {"path": relative, "number": record}
         validation = await self._auto_validate()
         if validation is not None:
             payload["validation"] = validation
         return _ok("number_add", payload)
+
     # ---- specs ----
     def _build_specs(self) -> list[ToolSpec]:
         """Tool descriptions, written for a capable colleague new to Panda (R2-411).

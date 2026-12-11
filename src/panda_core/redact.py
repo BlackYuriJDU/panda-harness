@@ -43,7 +43,9 @@ _KEYWORD_RE = re.compile(
 _QUOTED_VALUE_LIMIT = 4096
 _NAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
 _SEP_RE = re.compile(r"[\"']?[ \t]{0,3}[=:][ \t]{0,3}([\"']?)")
-_VALUE_RE = re.compile(r"[^&\s\"',;}]{6,}")
+# An unquoted value runs to whitespace, `&` or a quote, commas inside included
+# (`PASSWORD=ab,cdefgh`); only separators trailing it are left out.
+_VALUE_RE = re.compile(r"[^&\s\"']+")
 _NOT_SECRET_NAMES = frozenset({"pwd", "oldpwd"})
 
 _registered: set[str] = set()
@@ -153,7 +155,12 @@ def _value_span(text: str, start: int, quote: str) -> tuple[int, int] | None:
         if close > start:
             return start, close
     value = _VALUE_RE.match(text, start)
-    return (value.start(), value.end()) if value else None
+    if value is None:
+        return None
+    end = value.start() + len(value.group().rstrip(",;}"))
+    if end - value.start() < 6:
+        return None
+    return value.start(), end
 
 
 def _redact_assignments(text: str) -> str:

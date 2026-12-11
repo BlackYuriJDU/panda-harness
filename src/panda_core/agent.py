@@ -795,8 +795,21 @@ class Agent:
             return "", Usage()
         text = "".join(parts)
         assistant: dict[str, Any] = {"role": "assistant", "content": text or None}
-        if meta_box[0]:
-            assistant["provider_meta"] = meta_box[0]
+        meta = meta_box[0]
+        blocks = meta.get("anthropic_content") if meta else None
+        if meta and isinstance(blocks, list):
+            # The summary's tool calls are dropped, so their replayed `tool_use`
+            # blocks go too: replaying them would invent results for calls never run.
+            meta = {
+                **meta,
+                "anthropic_content": [
+                    block
+                    for block in blocks
+                    if not (isinstance(block, dict) and block.get("type") == "tool_use")
+                ],
+            }
+        if meta:
+            assistant["provider_meta"] = meta
         self.messages.append(assistant)
         summary_usage = usage_box[0]
         # The summary is the latest response: its size is the context now in use.

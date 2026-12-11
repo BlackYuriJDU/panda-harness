@@ -31,6 +31,7 @@ from panda_core.display import sanitize_display
 from panda_core.errors import ConfigError, ExecutionTimeout, PandaError, UsageError
 from panda_core.limits import DEFAULT_MAX_STEPS
 from panda_core.policy import ENFORCED_ACTIONS, PLANNED_ACTIONS
+from panda_core.provider import Usage
 from panda_core.session import SessionLog, list_sessions
 from panda_core.version import __version__
 from panda_core.workspace import Workspace, resolve_chat_workspace
@@ -640,7 +641,14 @@ def _run_body(
         if json_output:
             render.print_json(
                 {
+                    # The run success fields, with nothing run yet, plus the plan.
                     "ok": True,
+                    "exit_code": 0,
+                    "status": "planned",
+                    "steps": 0,
+                    "tool_calls": 0,
+                    "blocked_calls": 0,
+                    "usage": Usage().to_dict(),
                     "dry_run": True,
                     "session_id": log.session_id,
                     "model": selected_model,
@@ -1264,27 +1272,25 @@ def session_recover(
 
     An unanchored approval or policy decision, or an event dated out of order, is
     never adopted. `--set-aside` keeps the anchored history, moves that event to
-    `<session>.set-aside.jsonl` and records it in `session.recovered`.
+    `set-aside/<session>.jsonl` and records it in `session.recovered`.
     """
 
     workspace = _load_workspace(root)
     log = SessionLog.resolve(
         workspace.sessions_dir, session_id, redact_enabled=workspace.config.logging.redact
     )
-    before = log.set_aside_path.stat().st_size if log.set_aside_path.exists() else 0
     recovered = log.recover(set_aside=set_aside)
-    moved = recovered and (
-        log.set_aside_path.exists() and log.set_aside_path.stat().st_size > before
-    )
+    # What recovery did is reported by recover itself, under the ledger lock.
+    moved = log.last_recovery == "set_aside"
     payload = {"ok": True, "session_id": log.session_id, "recovered": recovered}
     if moved:
-        payload["set_aside"] = log.set_aside_path.name
+        payload["set_aside"] = f"set-aside/{log.set_aside_path.name}"
     if json_output:
         render.print_json(payload)
     elif moved:
         typer.echo(
             f"recovered {log.session_id}: the unanchored event was set aside in "
-            f"{log.set_aside_path.name} and recorded"
+            f"set-aside/{log.set_aside_path.name} and recorded"
         )
     elif recovered:
         typer.echo(f"recovered {log.session_id}: one unanchored event adopted and recorded")
@@ -1380,18 +1386,9 @@ def policy_explain(
         else resource
     )
     decision = engine.decide(action, normalized)
-    matched = engine.matching_rules(action, normalized)
     # An untrusted workspace file is checked against the built-in policy too, and
     # its rule can be the one that decided: list those matches as well.
-    baseline = (
-        [
-            rule
-            for rule in engine.matching_rules(action, normalized, rules=engine.baseline.rules)
-            if rule not in matched
-        ]
-        if engine.baseline is not None
-        else []
-    )
+    matched, baseline = engine.explain(action, normalized)
     if json_output:
         render.print_json(
             {
@@ -1478,7 +1475,7 @@ def policy_trust(
     policy = load_policy(workspace.policy_path)
     digest = str(policy.source_sha256)
     rules = loosening_rules(policy)
-    dropped = dropped_rules(policy) if rules else []
+    dropped = dropped_rules(policy)
     trusted = is_trusted_digest(workspace.root, digest)
     listing = [
         {**rule.to_dict(), "wildcard": is_wildcard(rule), "change": rule.effect}
@@ -1493,7 +1490,7 @@ def policy_trust(
         render.trust_listing(workspace.policy_path, listing, trusted=trusted)
     if show:
         return
-    if not rules:
+    if not listing:
         if not json_output:
             typer.echo("nothing to trust: the file only tightens the built-in policy")
         else:

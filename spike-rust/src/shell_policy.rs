@@ -22,6 +22,8 @@ pub struct ShellVerdict {
     pub read_paths: Vec<String>,
 }
 
+const SUFFIX_SCAN_LIMIT: usize = 1000;
+
 fn verdict(effect: &'static str, rule_id: &str) -> ShellVerdict {
     ShellVerdict {
         effect,
@@ -722,7 +724,23 @@ fn string_verdicts(text: &str, depth: usize) -> Vec<Option<ShellVerdict>> {
     if SUBSTITUTIONS.iter().any(|mark| text.contains(mark)) {
         verdicts.push(Some(verdict("ask", "shell-substitution")));
     }
+    if has_redirection(text) {
+        // The shell opens the file itself, outside the read and write rules.
+        verdicts.push(Some(verdict("ask", "shell-redirection")));
+    }
     verdicts
+}
+
+/// Mirrors `_has_redirection`: a punctuation-only token with `<` or `>`.
+fn has_redirection(text: &str) -> bool {
+    match shlex_punctuation(text) {
+        Some(tokens) => tokens.iter().any(|token| {
+            !token.is_empty()
+                && token.chars().all(|ch| "();<>|&\n".contains(ch))
+                && (token.contains('<') || token.contains('>'))
+        }),
+        None => text.contains('<') || text.contains('>'),
+    }
 }
 
 fn unwrap(program_name: &str, args: &[String], depth: usize) -> Option<ShellVerdict> {
@@ -866,6 +884,10 @@ fn classify_at(argv: &[String], depth: usize, scan_suffix: bool) -> Option<Shell
     }
     if !scan_suffix {
         return None;
+    }
+    if argv.len() > SUFFIX_SCAN_LIMIT {
+        // Mirrors Python: a very long argv is not scanned suffix by suffix.
+        return Some(verdict("ask", "shell-too-long"));
     }
     // An unknown program followed by a known dangerous one (`mywrap git push --force`)
     // may be a wrapper Panda does not know: never let it look harmless. Each suffix

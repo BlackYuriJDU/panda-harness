@@ -32,6 +32,7 @@ EVENT_TYPE_RE = re.compile(r"^[a-z][a-z0-9_.]{2,63}$")
 HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 TAIL_WINDOW = 128 * 1024
 MAX_TAIL_BYTES = 256 * 1024 * 1024
+SET_ASIDE_DIR = "set-aside"
 
 
 def utc_now() -> str:
@@ -173,6 +174,8 @@ class SessionLog:
         self.lock_path = self.path.with_suffix(".lock")
         self._tail_type: str | None = None
         self._tail_ts: str | None = None
+        # What the last `recover()` did: "adopted", "set_aside" or None.
+        self.last_recovery: str | None = None
         self._tail_closed = False
         try:
             self._tail: tuple[int, str] | None = self._read_tail()
@@ -476,11 +479,12 @@ class SessionLog:
 
         An unanchored event that recovery may not adopt (an approval or policy
         decision, or one dated out of order) is refused. With `set_aside`, it is
-        moved to `<session>.set-aside.jsonl` instead, the log is cut back to its
+        moved to `set-aside/<session>.jsonl` instead, the log is cut back to its
         anchored prefix, and `session.recovered` records what was set aside: the
         verified history is kept and the unverified event is not adopted.
         """
 
+        self.last_recovery = None
         with file_lock(self.lock_path):
             self._refresh_tail()
             anchor = self._load_anchor()
@@ -489,6 +493,21 @@ class SessionLog:
             anchor_seq, anchor_hash = int(anchor.get("seq", -1)), str(anchor.get("hash"))
             if (anchor_seq, anchor_hash) == self._tail:
                 if self.verify().ok:
+                    pending = self._last_set_aside()
+                    if (
+                        pending is not None
+                        and pending.get("seq") == self._tail[0] + 1
+                        and pending.get("prev") == self._tail[1]
+                    ):
+                        # A set-aside cut the log but stopped before recording it.
+                        self._mark_set_aside(
+                            int(pending["seq"]),
+                            str(pending.get("hash")),
+                            str(pending.get("type")),
+                            anchor_seq,
+                            "an interrupted set-aside was completed",
+                        )
+                        return True
                     return False
                 raise SessionIntegrityError(
                     f"cannot recover {self.path}: the hash chain is not intact",
@@ -526,6 +545,7 @@ class SessionLog:
                         "the anchored history and move that event out of the log"
                     ),
                 )
+            self.last_recovery = "adopted"
             self._append_locked(
                 "session.recovered",
                 {
@@ -541,10 +561,34 @@ class SessionLog:
 
     @property
     def set_aside_path(self) -> Path:
-        return self.path.with_suffix(".set-aside.jsonl")
+        # A directory of its own keeps the archive out of session discovery
+        # (`s_*.jsonl` in the sessions directory) and out of `latest`.
+        return self.path.parent / SET_ASIDE_DIR / f"{self.session_id}.jsonl"
+
+    def _last_set_aside(self) -> dict[str, Any] | None:
+        """The last event moved to this session's set-aside archive, if any."""
+
+        path = self.set_aside_path
+        if not path.is_file():
+            return None
+        size = path.stat().st_size
+        with open(path, "rb") as handle:
+            handle.seek(max(0, size - MAX_TAIL_BYTES))
+            lines = [line for line in handle.read().splitlines() if line.strip()]
+        try:
+            record = json.loads(lines[-1].decode("utf-8")) if lines else None
+        except (UnicodeDecodeError, ValueError):
+            return None
+        return record if isinstance(record, dict) else None
 
     def _set_aside(self, event: Any, anchor_seq: int, problem: str) -> None:
-        """Move the unanchored last line out of the log (lock held by the caller)."""
+        """Move the unanchored last line out of the log (lock held by the caller).
+
+        Three durable steps: the event is appended to the archive in full, the log
+        is cut back to its anchor, and `session.recovered` records it. A retry after
+        an interruption finds the archived event and does not archive it twice; one
+        after the cut completes the record (`recover`).
+        """
 
         size = self.path.stat().st_size
         window = min(size, MAX_TAIL_BYTES + 1)
@@ -557,6 +601,19 @@ class SessionLog:
             raise SessionIntegrityError(f"cannot find the last event of {self.path}")
         offset = size - window + cut + 1
         line = chunk[cut + 1 :].rstrip(b"\r\n") + b"\n"
+        archived = self._last_set_aside()
+        if not (archived and archived.get("hash") == event.hash):
+            self._archive(line)
+        # Only once the whole event is safe elsewhere is it cut from the log.
+        with open(self.path, "r+b") as handle:
+            handle.truncate(offset)
+            handle.flush()
+            os.fsync(handle.fileno())
+        self._refresh_tail(force=True)
+        self._mark_set_aside(event.seq, event.hash, event.type, anchor_seq, problem)
+
+    def _archive(self, line: bytes) -> None:
+        ensure_dir(self.set_aside_path.parent)
         flags = (
             os.O_APPEND
             | os.O_CREAT
@@ -565,25 +622,39 @@ class SessionLog:
             | getattr(os, "O_BINARY", 0)
         )
         fd = os.open(self.set_aside_path, flags, 0o600)
+        start = os.fstat(fd).st_size
         try:
-            os.write(fd, line)
+            written = 0
+            while written < len(line):  # os.write may be short
+                count = os.write(fd, line[written:])
+                if count <= 0:
+                    raise SessionIntegrityError(
+                        f"short write to {self.set_aside_path}",
+                        hint="check free disk space; the session log was not changed",
+                    )
+                written += count
             os.fsync(fd)
+        except BaseException:
+            # Leave no partial line behind, so a retry starts from a clean archive.
+            with contextlib.suppress(OSError):
+                os.ftruncate(fd, start)
+                os.fsync(fd)
+            raise
         finally:
             os.close(fd)
-        # Only once the event is safe elsewhere is it cut from the log.
-        with open(self.path, "r+b") as handle:
-            handle.truncate(offset)
-            handle.flush()
-            os.fsync(handle.fileno())
-        self._refresh_tail(force=True)
+
+    def _mark_set_aside(
+        self, seq: int, digest: str, event_type: str, anchor_seq: int, reason: str
+    ) -> None:
+        self.last_recovery = "set_aside"
         self._append_locked(
             "session.recovered",
             {
-                "set_aside_seq": event.seq,
-                "set_aside_hash": event.hash,
-                "set_aside_type": event.type,
-                "set_aside_file": self.set_aside_path.name,
-                "reason": problem,
+                "set_aside_seq": seq,
+                "set_aside_hash": digest,
+                "set_aside_type": event_type,
+                "set_aside_file": f"{SET_ASIDE_DIR}/{self.set_aside_path.name}",
+                "reason": reason,
                 "anchor_seq": anchor_seq,
             },
         )
@@ -825,8 +896,7 @@ def _implausible_crash_event(previous: Any, adopted: Any) -> str | None:
         return f"an unanchored {adopted.type} is never adopted"
     if adopted.ts < previous.ts:
         return "the unanchored event is dated before the event it follows"
-    now = utc_now()
-    if adopted.ts > now and adopted.ts[:16] > now[:16]:
+    if adopted.ts > utc_now():
         return "the unanchored event is dated in the future"
     return None
 

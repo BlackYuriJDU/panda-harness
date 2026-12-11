@@ -442,10 +442,12 @@ fn decide_shell(policy: &PolicyDoc, text: &str) -> DecisionRow {
 /// Mirrors `_read_targets` at the workspace root: each operand as written and
 /// normalized, so `./notes.txt` meets a rule for `notes.txt`.
 fn read_targets(paths: &[String]) -> Vec<String> {
+    // Ordered for decision precedence; the set keeps membership checks linear.
     let mut targets: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for path in paths {
         for target in [path.clone(), normpath(&path.replace('\\', "/"))] {
-            if !targets.contains(&target) {
+            if seen.insert(target.clone()) {
                 targets.push(target);
             }
         }

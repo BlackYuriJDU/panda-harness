@@ -322,6 +322,31 @@ _SEPARATORS = frozenset(";&|()\n")
 _SUBSTITUTIONS = ("`", "$(", "<(", ">(")
 
 
+def _lex(text: str) -> tuple[list[str], bool]:
+    """Tokens of a shell string, and whether the lexer fell back to plain splitting."""
+
+    try:
+        lexer = shlex.shlex(text, posix=True, punctuation_chars=_PUNCTUATION)
+        lexer.whitespace = " \t\r"
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        return list(lexer), False
+    except ValueError:
+        return text.replace("\n", " ; ").split(), True
+
+
+def _has_redirection(text: str) -> bool:
+    """Whether a shell string opens a file by redirection (`>`, `>>`, `<`, `2>`...)."""
+
+    tokens, fallback = _lex(text)
+    if fallback:
+        return "<" in text or ">" in text
+    return any(
+        token and set(token) <= set(_PUNCTUATION) and ("<" in token or ">" in token)
+        for token in tokens
+    )
+
+
 def _split_command_string(text: str) -> list[list[str]]:
     """Commands in a shell string, split at `;`, `&&`, `||`, `|`, `&` and newlines.
 
@@ -329,14 +354,7 @@ def _split_command_string(text: str) -> list[list[str]]:
     comment would swallow the newline and join two commands into one.
     """
 
-    try:
-        lexer = shlex.shlex(text, posix=True, punctuation_chars=_PUNCTUATION)
-        lexer.whitespace = " \t\r"
-        lexer.whitespace_split = True
-        lexer.commenters = ""
-        tokens = list(lexer)
-    except ValueError:
-        tokens = text.replace("\n", " ; ").split()
+    tokens, _ = _lex(text)
     commands: list[list[str]] = [[]]
     for token in tokens:
         if token and set(token) <= _SEPARATORS:
@@ -393,6 +411,11 @@ def _string_verdicts(text: str, depth: int) -> list[ShellVerdict | None]:
     if any(mark in text for mark in _SUBSTITUTIONS):
         verdicts.append(
             _unknown("command substitution cannot be classified", "shell-substitution")
+        )
+    if _has_redirection(text):
+        # The shell opens the file itself, outside the read and write rules.
+        verdicts.append(
+            _unknown("a redirection opens a file outside the policy", "shell-redirection")
         )
     return verdicts
 
@@ -454,6 +477,9 @@ def _shell_string(args: list[str], depth: int) -> ShellVerdict | None:
     return None
 
 
+_SUFFIX_SCAN_LIMIT = 1000
+
+
 def classify_shell(
     argv: Sequence[str], _depth: int = 0, *, _scan_suffix: bool = True
 ) -> ShellVerdict | None:
@@ -475,6 +501,13 @@ def classify_shell(
     # may be a wrapper Panda does not know: never let it look harmless.
     if not _scan_suffix:
         return None
+    if len(argv) > _SUFFIX_SCAN_LIMIT:
+        # Scanning every suffix of a very long argv is quadratic work before the
+        # command's own timeout starts: a person decides instead.
+        return _unknown(
+            f"an unrecognised program with more than {_SUFFIX_SCAN_LIMIT} arguments",
+            "shell-too-long",
+        )
     # Each suffix is classified once, without its own suffix scan: rescanning the
     # suffixes of every suffix was exponential in the number of `rm` tokens.
     for offset in range(1, len(argv)):

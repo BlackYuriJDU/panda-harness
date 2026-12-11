@@ -416,6 +416,8 @@ def load_policy(path: Path) -> Policy:
         raw = json.loads(text)
     except json.JSONDecodeError as exc:
         raise ConfigError(f"invalid policy JSON in {path}: {exc.msg}") from exc
+    if not isinstance(raw, dict):
+        raise ConfigError(f"policy file must hold a JSON object: {path}")
     try:
         version = int(raw.get("schema_version", 0))
         if version != _SCHEMA_VERSION:
@@ -789,21 +791,48 @@ class PolicyEngine:
             decision = _stricter(decision, self._evaluate(self.baseline, action, resource, argv))
         return decision
 
+    def explain(self, action: str, resource: str) -> tuple[list[PolicyRule], list[PolicyRule]]:
+        """The rules the decision matched: the policy's, then the baseline's it adds.
+
+        Matched the way `decide` matches them (git options normalized, shell argv
+        tokens), so the list names the rules that actually took part.
+        """
+
+        argv = _split(resource) if action == "shell" else None
+        _, match_resource, _ = self._match_inputs(action, resource, argv)
+        own = self.matching_rules(action, match_resource, argv=argv, rules=self.policy.rules)
+        if self.baseline is None:
+            return own, []
+        built_in = self.matching_rules(
+            action, match_resource, argv=argv, rules=self.baseline.rules
+        )
+        return own, [rule for rule in built_in if rule not in own]
+
+    @staticmethod
+    def _match_inputs(
+        action: str, resource: str, argv: Sequence[str] | None
+    ) -> tuple[str, str, list[str] | None]:
+        """The resource as decided, the text rules match, and the command's tokens."""
+
+        normalized = resource.replace("\\", "/")
+        if action.lower() not in {"shell", "git"}:
+            return normalized, normalized, None
+        tokens = list(argv) if argv else _command_tokens(normalized)
+        if not tokens:
+            return normalized, normalized, None
+        tokens = _normalize_git(tokens)
+        return normalized, shlex.join(tokens), tokens
+
     def _evaluate(
         self, policy: Policy, action: str, resource: str, argv: Sequence[str] | None
     ) -> Decision:
-        normalized = resource.replace("\\", "/")
-        match_resource = normalized
+        normalized, match_resource, tokens = self._match_inputs(action, resource, argv)
         structured: tuple[str, str] | None = None
-        if action.lower() in {"shell", "git"}:
-            tokens = list(argv) if argv else _command_tokens(normalized)
-            if tokens:
-                tokens = _normalize_git(tokens)
-                match_resource = shlex.join(tokens)
-                if _shell_pipe_injection(tokens):
-                    structured = ("shell-pipe-injection", "remote code through a shell pipe")
-                else:
-                    structured = _git_destructive(tokens)
+        if tokens:
+            if _shell_pipe_injection(tokens):
+                structured = ("shell-pipe-injection", "remote code through a shell pipe")
+            else:
+                structured = _git_destructive(tokens)
         matched = self.matching_rules(action, match_resource, argv=argv, rules=policy.rules)
         if structured is not None:
             rule_id, reason = structured

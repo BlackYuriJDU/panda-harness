@@ -95,7 +95,18 @@ fn bounded(result: (bool, String, Value), limit: usize) -> (bool, String, Value)
         )
     };
     // The notice counts against the budget, as in Python's `_bounded`.
-    let keep = limit.saturating_sub(note(size).chars().count());
+    if note(size).chars().count() > limit {
+        if let Some(object) = data.as_object_mut() {
+            object.insert("result_truncated".into(), json!(true));
+            object.insert("result_chars".into(), json!(size));
+        }
+        let short: String = format!("[result truncated: {size} characters]")
+            .chars()
+            .take(limit)
+            .collect();
+        return (ok, short, data);
+    }
+    let keep = limit - note(size).chars().count();
     let cut: String = content.chars().take(keep).collect();
     let note = note(size - keep);
     if let Some(object) = data.as_object_mut() {

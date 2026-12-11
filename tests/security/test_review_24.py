@@ -299,24 +299,38 @@ def test_the_trust_preview_lists_ask_rules_and_reordered_built_ins() -> None:
     assert loosening_rules(Policy(rules=tuple(built_in))) == []
 
 
-def test_grant_and_revoke_take_the_store_lock(workspace, tmp_path) -> None:
-    import threading
+def test_grant_and_revoke_read_the_store_only_under_its_lock(workspace, monkeypatch) -> None:
+    import contextlib
 
-    from panda_core.atomic import file_lock
-    from panda_core.trust import _lock_path, grant, is_trusted, revoke
+    import panda_core.trust as trust
 
     _policy_file(workspace, [_PYTEST])
-    done = threading.Event()
-    with file_lock(_lock_path()):
-        worker = threading.Thread(
-            target=lambda: (grant(workspace.root, workspace.policy_path), done.set())
-        )
-        worker.start()
-        time.sleep(0.3)
-        assert not done.is_set()  # the grant waits for the store
-    worker.join(5)
-    assert done.is_set() and is_trusted(workspace.root, workspace.policy_path)
-    assert revoke(workspace.root) and not is_trusted(workspace.root, workspace.policy_path)
+    seen: list[str] = []
+    held = {"now": False}
+    real_lock, real_load = trust.file_lock, trust._load
+
+    @contextlib.contextmanager
+    def lock(path, **kwargs):
+        with real_lock(path, **kwargs):
+            held["now"] = True
+            seen.append("lock")
+            try:
+                yield
+            finally:
+                held["now"] = False
+
+    def load():
+        seen.append("load" if held["now"] else "load-unlocked")
+        return real_load()
+
+    monkeypatch.setattr(trust, "file_lock", lock)
+    monkeypatch.setattr(trust, "_load", load)
+    trust.grant(workspace.root, workspace.policy_path)
+    assert seen == ["lock", "load"]
+    assert trust.revoke(workspace.root)
+    assert seen == ["lock", "load", "lock", "load"]
+    monkeypatch.setattr(trust, "_load", real_load)
+    assert not trust.is_trusted(workspace.root, workspace.policy_path)
 
 
 # ---- session ledger -------------------------------------------------------------
@@ -612,3 +626,251 @@ def test_run_dry_run_json_prints_the_plan_and_records_the_approval_mode(workspac
     start = next(event for event in log.events() if event.type == "session.start")
     assert start.data["metadata"]["approval_mode"] == "auto"
     assert start.data["metadata"]["workspace_policy"]["source"] in {"file", "built-in"}
+
+
+# ---- second review ---------------------------------------------------------------
+
+
+def test_an_unquoted_credential_with_a_comma_is_redacted() -> None:
+    assert redact_text("PASSWORD=ab,cdefgh") == f"PASSWORD={REDACTED}"
+    assert redact_text("PASSWORD=abcdef,ghi") == f"PASSWORD={REDACTED}"
+    assert redact_text("token: abcdefg}, x") == f"token: {REDACTED}}}, x"
+
+
+def test_a_redirection_in_a_shell_string_needs_a_person() -> None:
+    verdict = classify_shell(["sh", "-c", "pytest -q > out.txt"])
+    assert verdict is not None and verdict.effect == "ask"
+    assert verdict.effect_class == "exec_unknown"
+    plain = classify_shell(["sh", "-c", "pytest -q"])
+    assert plain is not None and plain.effect_class == "exec_local"
+
+
+def test_a_very_long_unknown_command_is_not_scanned_suffix_by_suffix() -> None:
+    started = time.monotonic()
+    verdict = classify_shell(["mywrap", *(["rm"] * 20_000)])
+    assert verdict is not None and verdict.rule_id == "shell-too-long"
+    assert time.monotonic() - started < 1
+
+
+def _set_aside_session(tmp_path, monkeypatch):
+    from panda_core.session import SessionLog
+
+    session = SessionLog.create(tmp_path / "s", label="t")
+    session.append("note", {"i": 1})
+    return session, _crash_during(session, "policy.decision", {"action": "shell"}, monkeypatch)
+
+
+def test_the_set_aside_archive_stays_out_of_session_discovery(workspace, monkeypatch) -> None:
+    import json
+
+    from typer.testing import CliRunner
+
+    from panda_cli.main import app
+    from panda_core.session import SessionLog
+
+    session = SessionLog.create(workspace.sessions_dir, label="t")
+    session.append("note", {"i": 1})
+    reopened = _crash_during(session, "policy.decision", {"action": "shell"}, monkeypatch)
+    assert reopened.recover(set_aside=True) and reopened.last_recovery == "set_aside"
+    assert reopened.set_aside_path.parent.name == "set-aside"
+    assert SessionLog.latest(workspace.sessions_dir).session_id == session.session_id
+    command = ["session", "verify", "--root", str(workspace.root), "--json"]
+    result = CliRunner().invoke(app, command)
+    assert result.exit_code == 0, result.output
+    assert [item["ok"] for item in json.loads(result.stdout)["sessions"]] == [True]
+
+
+def test_an_interrupted_set_aside_is_completed_on_retry(tmp_path, monkeypatch) -> None:
+    from panda_core.session import SessionLog
+
+    session, reopened = _set_aside_session(tmp_path, monkeypatch)
+
+    def stop(self, *args, **kwargs):
+        raise OSError("simulated crash after the cut")
+
+    monkeypatch.setattr(SessionLog, "_mark_set_aside", stop)
+    with pytest.raises(OSError):
+        reopened.recover(set_aside=True)
+    monkeypatch.undo()
+    log = SessionLog.open(session.path)
+    assert log.recover() is True and log.last_recovery == "set_aside"
+    events = list(log.events())
+    assert events[-1].type == "session.recovered"
+    assert events[-1].data["set_aside_type"] == "policy.decision"
+    assert len(log.set_aside_path.read_text(encoding="utf-8").splitlines()) == 1
+    assert log.verify().ok and log.recover() is False
+
+
+def test_a_set_aside_retried_before_the_cut_archives_the_event_once(
+    tmp_path, monkeypatch
+) -> None:
+    from panda_core.session import SessionLog
+
+    session, reopened = _set_aside_session(tmp_path, monkeypatch)
+    real_open = open
+
+    def no_cut(path, mode="r", *args, **kwargs):
+        if mode == "r+b":
+            raise OSError("simulated crash before the cut")
+        return real_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", no_cut)
+    with pytest.raises(OSError):
+        reopened.recover(set_aside=True)
+    monkeypatch.undo()
+    log = SessionLog.open(session.path)
+    assert log.recover(set_aside=True) is True
+    assert len(log.set_aside_path.read_text(encoding="utf-8").splitlines()) == 1
+    assert log.verify().ok
+
+
+def test_a_failed_archive_write_leaves_the_log_intact(tmp_path, monkeypatch) -> None:
+    import panda_core.session as session_module
+    from panda_core.errors import SessionIntegrityError
+    from panda_core.session import SessionLog
+
+    session, reopened = _set_aside_session(tmp_path, monkeypatch)
+    before = session.path.read_bytes()
+    monkeypatch.setattr(session_module.os, "write", lambda fd, data: 0)
+    with pytest.raises(SessionIntegrityError, match="short write"):
+        reopened.recover(set_aside=True)
+    monkeypatch.undo()
+    assert session.path.read_bytes() == before
+    assert SessionLog.open(session.path).set_aside_path.read_bytes() == b""
+
+
+def test_an_event_dated_later_in_the_same_minute_is_not_adopted() -> None:
+    from types import SimpleNamespace
+
+    import panda_core.session as session_module
+
+    now = session_module.utc_now()
+    later = now[:17] + "59.999Z" if now[17:19] != "59" else now
+    previous = SimpleNamespace(ts=now)
+    adopted = SimpleNamespace(type="note", ts=later)
+    if later > now:
+        assert session_module._implausible_crash_event(previous, adopted)
+
+
+def test_a_file_that_only_drops_built_in_rules_can_be_reviewed_and_trusted(workspace) -> None:
+    import json
+
+    from typer.testing import CliRunner
+
+    from panda_cli.main import app
+    from panda_core.trust import is_trusted
+
+    rules = [r.to_dict() for r in default_policy().rules if r.id != "write-default-deny"]
+    workspace.policy_path.write_text(
+        json.dumps({"schema_version": 1, "default": "ask", "rules": rules}), encoding="utf-8"
+    )
+    base = ["policy", "trust", "--root", str(workspace.root), "--json"]
+    shown = json.loads(CliRunner().invoke(app, [*base, "--show"]).stdout)
+    assert [r["id"] for r in shown["loosening_rules"]] == ["write-default-deny"]
+    result = CliRunner().invoke(app, [*base, "--yes"])
+    assert result.exit_code == 0, result.output
+    assert is_trusted(workspace.root, workspace.policy_path)
+
+
+def test_an_oversized_or_non_object_policy_is_never_trusted(workspace) -> None:
+    from panda_core.errors import ConfigError
+    from panda_core.policy import MAX_POLICY_BYTES, load_policy
+    from panda_core.trust import policy_sha256
+
+    workspace.policy_path.write_text("[]", encoding="utf-8")
+    with pytest.raises(ConfigError, match="JSON object"):
+        load_policy(workspace.policy_path)
+    assert policy_sha256(workspace.root, workspace.policy_path) is None
+    workspace.policy_path.write_text(" " * (MAX_POLICY_BYTES + 1), encoding="utf-8")
+    assert policy_sha256(workspace.root, workspace.policy_path) is None
+
+
+def test_explain_lists_built_in_rules_as_the_decision_matched_them() -> None:
+    engine = PolicyEngine(
+        Policy(rules=(_rule("x", ["read"], ["*"], "allow"),)), baseline=default_policy()
+    )
+    own, built_in = engine.explain("shell", "git --no-pager push")
+    assert "shell-push" in {rule.id for rule in built_in}
+
+
+def test_dry_run_json_carries_the_run_success_fields(workspace) -> None:
+    import json
+
+    from typer.testing import CliRunner
+
+    from panda_cli.main import app
+
+    command = ["run", "check", "--root", str(workspace.root), "--json", "--dry-run"]
+    payload = json.loads(CliRunner().invoke(app, command).stdout)
+    for key in ("ok", "exit_code", "status", "steps", "tool_calls", "blocked_calls", "usage"):
+        assert key in payload
+    assert payload["status"] == "planned" and payload["exit_code"] == 0
+
+
+def test_the_runtime_records_the_policy_it_enforces(workspace) -> None:
+    from panda_cli.runtime import ChatRuntime
+    from panda_core.session import SessionLog
+
+    log = SessionLog.create(
+        workspace.sessions_dir,
+        label="cli",
+        metadata={"workspace_policy": {"source": "file", "trusted": True}},
+    )
+    runtime = ChatRuntime(workspace, session=log, label="t")
+    try:
+        states = [e.data for e in log.events() if e.type == "policy.state"]
+        assert states == [{"workspace_policy": runtime.policy_state}]
+    finally:
+        runtime.close()
+
+
+def test_a_dropped_summary_call_is_not_replayed(workspace) -> None:
+    from tests.test_agent import make_agent
+
+    from panda_core.provider import DoneEvent, TextDelta, ToolCall
+
+    call = ToolCall(id="c1", name="read_file", arguments='{"path":"README.md"}')
+    blocks = [{"type": "text", "text": "summary"},
+              {"type": "tool_use", "id": "c9", "name": "read_file", "input": {}}]
+    step = [DoneEvent(finish_reason="tool_calls", tool_calls=(call,))]
+    summary = [TextDelta("summary"),
+               DoneEvent(finish_reason="tool_calls",
+                         tool_calls=(ToolCall(id="c9", name="read_file", arguments="{}"),),
+                         metadata={"anthropic_content": blocks})]
+    agent, _, _ = make_agent(workspace, [step, summary], max_steps=1)
+    asyncio.run(agent.run_turn("go"))
+    last = agent.messages[-1]
+    kept = last.get("provider_meta", {}).get("anthropic_content", [])
+    assert [b["type"] for b in kept] == ["text"]
+
+
+def test_an_oversized_sgr_parameter_is_dropped() -> None:
+    text = _sink_text("\x1b[" + "9" * 5000 + "mX\x1b[31mY")
+    assert "9999" not in text and "\x1b[31mY" in text
+
+
+def test_a_schema_without_properties_reports_the_extra_argument() -> None:
+    problem = _schema_problem({"type": "object", "additionalProperties": False}, {"x": 1})
+    assert problem == "unknown argument(s) x; allowed: none"
+
+
+def test_a_tiny_budget_still_bounds_the_result() -> None:
+    from panda_core.tools import ToolResult, _bounded
+
+    cut = _bounded(ToolResult(ok=True, content="x" * 500, data={}), 20)
+    assert len(cut.content) <= 20 and cut.data["result_truncated"]
+
+
+def test_a_file_listed_but_gone_before_the_check_marks_the_hash_incomplete(
+    tmp_path, monkeypatch
+) -> None:
+    import panda_core.treehash as treehash
+
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "a.txt").write_text("a", encoding="utf-8")
+    monkeypatch.setattr(
+        treehash.os, "walk", lambda base: iter([(str(corpus), [], ["a.txt", "ghost.txt"])])
+    )
+    result = treehash.tree_hash(tmp_path)
+    assert result.truncated and result.files == 1

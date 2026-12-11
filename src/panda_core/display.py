@@ -91,7 +91,12 @@ _HIDING_SGR = frozenset({8})
 def _safe_sgr(match: re.Match[str]) -> str:
     """Keep an SGR sequence without the parameters that hide text."""
 
-    params = [int(p) if p else 0 for p in match.group(1).split(";")]
+    raw = match.group(1).split(";")
+    if len(raw) > 32 or any(len(p) > 5 for p in raw):
+        # No colour needs more: an oversized parameter is dropped with its sequence
+        # (a 5000-digit one would also exceed int()'s digit limit).
+        return ""
+    params = [int(p) if p else 0 for p in raw]
     kept: list[int] = []
     index = 0
     while index < len(params):

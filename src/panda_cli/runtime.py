@@ -8,6 +8,7 @@ renders events, and answers approvals; enforcement stays below it.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -15,7 +16,7 @@ from typing import Any
 
 from panda_core.agent import Agent, AgentEvent, TurnResult
 from panda_core.config import split_model
-from panda_core.errors import ConfigError
+from panda_core.errors import ConfigError, PandaError
 from panda_core.model_catalog import CAPTURED_AT, snapshot_models
 from panda_core.policy import engine_for, load_policy_or_default
 from panda_core.provider import (
@@ -104,6 +105,8 @@ class ChatRuntime:
                 private=private,
                 redact_enabled=workspace.config.logging.redact,
             )
+        else:
+            self._record_policy_state(session)
         self.session = session
         self.provider = OpenCodeProvider(
             workspace.config.provider, model=model or workspace.config.model
@@ -286,6 +289,18 @@ class ChatRuntime:
             for event in self.session.events()
         ]
 
+    def _record_policy_state(self, session: SessionLog) -> None:
+        """Record the policy this runtime enforces when it differs from the ledger's start.
+
+        A ledger created by the CLI records the policy state it saw; trust can change
+        before the runtime builds its engine, so the enforced state is what counts.
+        """
+
+        if session.is_closed() or _start_policy_state(session) == self.policy_state:
+            return
+        with contextlib.suppress(PandaError, OSError):
+            session.append("policy.state", {"workspace_policy": self.policy_state})
+
     def close(self, status: str | None = None) -> None:
         """End the session; by default with the last turn's real status (R2-312).
 
@@ -322,6 +337,17 @@ def _policy_state(policy: Any, from_file: bool, engine: Any) -> dict[str, Any]:
     trusted = engine.baseline is None
     ignored = 0 if trusted else sum(r.effect == "allow" for r in loosening_rules(policy))
     return {"source": "file", "trusted": trusted, "ignored_allow_rules": ignored}
+
+
+def _start_policy_state(session: Any) -> Any:
+    try:
+        first = next(iter(session.events()), None)
+    except Exception:  # noqa: BLE001 - an unreadable start just means "not recorded"
+        return None
+    if first is None or first.type != "session.start":
+        return None
+    metadata = first.data.get("metadata") if isinstance(first.data, dict) else None
+    return metadata.get("workspace_policy") if isinstance(metadata, dict) else None
 
 
 def policy_notice(state: dict[str, Any]) -> str | None:

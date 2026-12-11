@@ -69,7 +69,11 @@ def tree_hash(root: Path, cache: dict[str, tuple[object, ...]] | None = None) ->
             dirs[:] = sorted(d for d in dirs if d not in _SKIP_DIRS)
             for name in sorted(names):
                 path = Path(current) / name
-                if path.is_symlink() or not path.is_file():
+                if path.is_symlink():
+                    continue
+                if not path.is_file():
+                    if not path.exists():
+                        truncated = True  # listed by the walk, gone before the check
                     continue
                 if len(entries) >= MAX_FILES:
                     truncated = True
