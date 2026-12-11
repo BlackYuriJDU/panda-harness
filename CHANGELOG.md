@@ -93,6 +93,20 @@ gateway (the PLE competition). Every change is opt-in; defaults are unchanged.
 - Study links and claim files must stay inside the workspace.
 - Shell commands are classified by argv tokens rather than by text.
 - MCP `validate` and `study_show` go through the tool registry's policy checks.
+- The session ledger fails closed: a short or failed append raises, the next
+  start refuses a damaged ledger, and `SessionLog.recover()` is the explicit way
+  to keep the valid prefix. An agent whose ledger cannot record stops the turn
+  with `SessionIntegrityError` before any further tool runs.
+- A turn cut off by `length`, `max_tokens`, `content_filter`, `refusal` or
+  `incomplete` ends as `incomplete`, and its tool calls are not executed.
+- Typed provider and policy errors now close the turn in the ledger with
+  `turn.end` status `error`; tool calls left without a result are answered.
+- Context trimming keeps the goal, the current request and a single
+  `[contexto resumido: N mensagens]` marker; `context.trim` records the
+  SHA-256 of every removed message, and the last six messages leave only when
+  the budget cannot hold them.
+- `/clear`, Ctrl+L, `/model`, `/study use` and `!cmd` are refused while a turn
+  is running, and the agent raises a usage error for the same changes.
 
 ### Added
 
