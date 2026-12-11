@@ -125,6 +125,23 @@ gateway (the PLE competition). Every change is opt-in; defaults are unchanged.
   an empty, partial or all-skipped report is a contract failure. The validator
   no longer inherits credentials from the environment. The scaffolded
   validator reports all nine checks.
+- Model, tool and workspace text is printed literally: Rich markup is not
+  interpreted, terminal control sequences are removed and invisible bidi or
+  zero-width characters are shown as `<U+XXXX>`. `--auto` never approves a push.
+- The approval modal scrolls the whole preview with a hidden-lines counter,
+  stays locked until the end has been seen, arms after 0.4 s, and needs `y`
+  twice for high or critical risk.
+- Redaction matches credential names inside longer names (`DB_PASSWORD=`,
+  `AWS_SECRET_ACCESS_KEY=`), adds AKIA, AIza, xox and gh tokens, and removes the
+  exact provider key wherever it appears.
+- The git status probe cannot run `core.fsmonitor` from the corpus, file locks
+  time out, writes keep the file mode and refuse a file changed while approval
+  waited, the cockpit crash log is redacted and private, and `init` stops
+  rewriting `config.json` on every run.
+- The legacy OpenCode export no longer repeats prefix allows or lets an ask
+  override a generated deny, and passes a scrubbed environment.
+- The CONTRACT is checked against the code by `tests/test_contract.py`, and
+  `--private` also stores the assistant's prose as a hash.
 
 ### Added
 
