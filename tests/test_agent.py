@@ -301,7 +301,9 @@ def test_provider_error_is_logged_and_reraised(workspace) -> None:
         asyncio.run(agent.run_turn("fail"))
     types = event_types(session)
     assert "error" in types
-    assert "turn.end" not in types
+    # Every turn is closed in the ledger, also when the provider fails (AGT-001).
+    assert types[-1] == "turn.end"
+    assert [e for e in session.events() if e.type == "turn.end"][-1].data["status"] == "error"
 def test_cancellation_is_logged_and_bounded(workspace) -> None:
     class HangingProvider:
         async def stream(self, messages, tools=None, model=None, session_id=None):
@@ -776,7 +778,9 @@ def test_memory_ledger_is_bounded() -> None:
     ledger.close()
     assert ledger.is_closed()
 
-def test_ledger_failure_marks_the_turn_unverified(workspace, monkeypatch) -> None:
+def test_ledger_failure_stops_the_turn(workspace, monkeypatch) -> None:
+    # No record, no action: a ledger that cannot record raises before the
+    # model's next step instead of finishing the turn as "unverified".
     from panda_core.errors import SessionIntegrityError
 
     agent, session, _ = make_agent(
@@ -787,8 +791,8 @@ def test_ledger_failure_marks_the_turn_unverified(workspace, monkeypatch) -> Non
         raise SessionIntegrityError("probe: anchor mismatch")
 
     monkeypatch.setattr(session, "append", boom)
-    result = asyncio.run(agent.run_turn("hi"))
-    assert result.status == "unverified"
+    with pytest.raises(SessionIntegrityError):
+        asyncio.run(agent.run_turn("hi"))
 
 
 def test_approval_request_keeps_only_a_preview_digest(workspace) -> None:

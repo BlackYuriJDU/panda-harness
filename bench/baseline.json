@@ -33,10 +33,10 @@
       "steps": 4,
       "tool_calls": 3,
       "tool_failures": 0,
-      "prompt_tokens": 12504,
+      "prompt_tokens": 12597,
       "completion_tokens": 29,
-      "cache_read_tokens": 9378,
-      "cache_write_tokens": 3126,
+      "cache_read_tokens": 3048,
+      "cache_write_tokens": 9549,
       "trim_events": 3,
       "ledger_events": 26
     }

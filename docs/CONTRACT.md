@@ -242,6 +242,7 @@ lowering completion.
 | `panda session show <id>` | Show events and verification state. |
 | `panda session verify [id]` | Verify one session or all sessions. |
 | `panda session close <id>` | Append a terminal `session.end` event. |
+| `panda session recover <id>` | Adopt one unanchored event after a crash and record `session.recovered`. |
 | `panda policy check <action> <resource>` | Evaluate one action. |
 | `panda policy explain <action> <resource>` | Show the matching rules. |
 | `panda policy show` | Print the effective policy. |
@@ -284,6 +285,31 @@ panda chat [--model M] [--max-steps N] [--session ID] [--auto] [--private]
   `max_steps`, `cancelled`, or `deadline` (library callers that set
   `Agent(deadline_seconds=...)`; the step cut by the clock is discarded).
 - A timeout maps to exit code `4`.
+- **The ledger is on the critical path.** If an event cannot be recorded (disk full,
+  anchor mismatch, closed session), the turn stops before the next model step or
+  tool runs, with a session-integrity error (exit `4`). The turn ends with status
+  `ledger_failed` when the ledger still accepts that final event. There is no
+  degraded mode.
+- **A cut-off answer is not `completed`.** When the provider stops with
+  `length`, `max_tokens`, `content_filter`, `refusal` or `incomplete`, the turn
+  status is `incomplete` and `turn.end` carries `finish_reason`. Tool calls from a
+  cut-off step are dropped, not executed, because their arguments may be truncated.
+- **Nothing rewrites the conversation during a turn.** `/clear`, `Ctrl+L`, `/model`,
+  `/study ...` and `!command` are refused with a notice while a turn is running in the
+  cockpit, and the agent raises a usage error (exit `2`) if its model, active study or
+  history is changed mid-turn.
+- **Context trimming never drops the task.** When the conversation exceeds the
+  context budget, the system prompt, the first user message (the goal), the current
+  turn's user message and the summary marker are always kept. The last six messages
+  are dropped only when the budget cannot hold them. Removed messages are replaced by
+  one marker message right after the goal (`[contexto resumido: N mensagens]`, with
+  the tools used), and a `context.trim` event records how many messages were removed
+  and the SHA-256 of each. Tool results always leave with their assistant message.
+- An unexpected exception in a tool becomes a failed tool result; any other
+  unexpected exception, and any typed error such as a provider failure, still writes a
+  `turn.end` with status `error`. Tool calls
+  left without a result by a cancellation or an error are answered with a failed
+  result, so the conversation stays valid.
 
 ### 4.2 `panda models`
 
@@ -483,6 +509,22 @@ model and turn count. Redaction runs before hashing and persistence. `--private`
 keeps task text out of every record.
 
 `panda session verify` exits `1` if any session fails verification.
+
+**Appending is strict.** A new event is written only when the anchor names exactly
+the current tail. An anchor behind the tail (a crash between the write and the
+anchor, or an event forged into the file) stops the writer with a session-integrity
+error (exit `4`) instead of being absorbed by the next append. `panda session
+recover <id>` is the explicit repair: it adopts **one** unanchored event after
+checking the whole hash chain, and records a `session.recovered` event
+(`adopted_seq`, `adopted_hash`, `adopted_type`, `adopted_ts`, `anchor_seq`) so the
+adopted event stays visible. It does nothing on a healthy session (exit `0`) and
+refuses with exit `4` when more than one event is unanchored, the log is shorter
+than the anchor, or the chain is not intact.
+
+**Limit of the guarantee.** The chain and the anchor detect edits that are not
+coordinated. Someone who can write both the log and the anchor can rebuild the whole
+chain and `verify` will pass. Closing that needs a signature or MAC whose key lives
+outside the workspace; it is on the roadmap, not promised here.
 
 ## 10. MCP export (optional)
 
