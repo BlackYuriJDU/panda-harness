@@ -1181,3 +1181,19 @@ def test_a_second_cancellation_still_waits_for_a_started_write(tmp_path) -> None
         assert done.is_set()
 
     asyncio.run(scenario())
+
+
+def test_a_forged_torn_record_adds_no_marker(tmp_path) -> None:
+    import json
+
+    from panda_core.session import SessionLog
+
+    session = SessionLog.create(tmp_path / "s", label="t")
+    session.append("note", {"i": 1})
+    tail = list(session.events())[-1]
+    session.torn_path.parent.mkdir()
+    forged = {"after_seq": tail.seq, "after_hash": tail.hash, "bytes": 99, "fragment_b64": "eA=="}
+    session.torn_path.write_text(json.dumps(forged) + "\n")
+    log = SessionLog.open(session.path)
+    assert log.recover() is False
+    assert list(SessionLog.open(session.path).events())[-1].hash == tail.hash

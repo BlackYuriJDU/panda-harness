@@ -486,6 +486,10 @@ class SessionLog:
         moved to `set-aside/<session>.jsonl` instead, the log is cut back to its
         anchored prefix, and `session.recovered` records what was set aside: the
         verified history is kept and the unverified event is not adopted.
+
+        A last line a crash left without its newline is dealt with first: a whole
+        event only gets its newline back; any other fragment is moved to
+        `set-aside/<session>.torn` with `set_aside` (see `_repair_torn_tail`).
         """
 
         self.last_recovery = None
@@ -523,6 +527,7 @@ class SessionLog:
                         and cut is not None
                         and cut.get("after_seq") == self._tail[0]
                         and cut.get("after_hash") == self._tail[1]
+                        and _torn_record_ok(cut)
                     ):
                         # A torn line was cut, but the cut was never recorded.
                         self._mark_torn(int(cut.get("bytes", 0)), anchor_seq)
@@ -1055,6 +1060,16 @@ def _last_record(path: Path) -> dict[str, Any] | None:
     except (UnicodeDecodeError, ValueError):
         return None
     return record if isinstance(record, dict) else None
+
+
+def _torn_record_ok(record: dict[str, Any]) -> bool:
+    """A torn-line archive record whose byte count matches the fragment it keeps."""
+
+    try:
+        fragment = base64.b64decode(str(record.get("fragment_b64", "")), validate=True)
+    except ValueError:
+        return False
+    return bool(fragment) and record.get("bytes") == len(fragment)
 
 
 def _last_line(fd: int, end: int) -> bytes:

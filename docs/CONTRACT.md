@@ -762,7 +762,9 @@ keeps it in `set-aside/<id>.torn` (one JSON record with `after_seq`, `after_hash
 with `torn_bytes`, `torn_file` and `anchor_seq`. It does so only when the anchor names
 the event just before the fragment and the session was not closed; otherwise it
 refuses before changing the log. A rerun after an interruption neither archives the
-fragment twice nor leaves the cut unrecorded.
+fragment twice nor leaves the cut unrecorded, provided it runs before anything else is
+appended to the log. `--json` reports `"repaired": "line_ending"` when only the newline
+was restored.
 
 **Limit of the guarantee.** The chain and the anchor detect edits that are not
 coordinated. Someone who can write both the log and the anchor can rebuild the whole

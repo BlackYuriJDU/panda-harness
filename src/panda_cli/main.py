@@ -1289,6 +1289,8 @@ def session_recover(
     payload = {"ok": True, "session_id": log.session_id, "recovered": recovered}
     if moved:
         payload["set_aside"] = log.last_recovery_file
+    if log.last_recovery == "repaired":
+        payload["repaired"] = "line_ending"
     if json_output:
         render.print_json(payload)
     elif moved:
