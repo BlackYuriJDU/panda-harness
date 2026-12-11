@@ -82,6 +82,17 @@ gateway (the PLE competition). Every change is opt-in; defaults are unchanged.
   The same file cannot select `provider.endpoint_profile: generic` or point
   `anthropic_base_url` / `google_base_url` elsewhere; the generic profile is
   built in code.
+- Files the workspace names (config, policy, registry, validator) are refused
+  when they are symlinks, and `panda status` no longer runs the Node binary the
+  corpus names; the doctor records the measured version instead.
+- Workspace policy gains a `hard_deny` floor: it can no longer default to
+  `allow`, rule effects are validated, and credential files (`.netrc`,
+  `.npmrc`, `.ssh/*`, cloud credentials, key stores) are denied at any depth.
+- `grep` and `list_files` apply the read policy to every hit, judged also by
+  its symlink target; refused files are omitted and counted.
+- Study links and claim files must stay inside the workspace.
+- Shell commands are classified by argv tokens rather than by text.
+- MCP `validate` and `study_show` go through the tool registry's policy checks.
 
 ### Added
 
