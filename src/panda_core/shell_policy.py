@@ -316,29 +316,85 @@ def _read_only(rest: Sequence[str], config: bool) -> ShellVerdict:
     return ShellVerdict(effect, risk, reason, rule, tuple(paths))
 
 
+_PUNCTUATION = "();<>|&\n"
+_SEPARATORS = frozenset(";&|()\n")
+# Shell syntax that runs a command this module cannot see as argv.
+_SUBSTITUTIONS = ("`", "$(", "<(", ">(")
+
+
 def _split_command_string(text: str) -> list[list[str]]:
-    """Commands in a shell string, split at `;`, `&&`, `||`, `|` and `&`."""
+    """Commands in a shell string, split at `;`, `&&`, `||`, `|`, `&` and newlines.
+
+    A newline ends a command as `;` does, and `#` is not read as a comment: a
+    comment would swallow the newline and join two commands into one.
+    """
 
     try:
-        lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
+        lexer = shlex.shlex(text, posix=True, punctuation_chars=_PUNCTUATION)
+        lexer.whitespace = " \t\r"
         lexer.whitespace_split = True
+        lexer.commenters = ""
         tokens = list(lexer)
     except ValueError:
-        tokens = text.split()
+        tokens = text.replace("\n", " ; ").split()
     commands: list[list[str]] = [[]]
     for token in tokens:
-        if token and set(token) <= set(";&|()"):
+        if token and set(token) <= _SEPARATORS:
             commands.append([])
         else:
             commands[-1].append(token)
     return [command for command in commands if command]
 
 
-def _worst(verdicts: Sequence[ShellVerdict | None]) -> ShellVerdict | None:
-    found = [v for v in verdicts if v is not None]
-    if not found:
+# How far each class is from what `--auto` may approve; a mix takes the farthest.
+_CLASS_RANK = {
+    "exec_local": 0,
+    "read": 1,
+    "exec_unknown": 2,
+    "network": 3,
+    "publish": 4,
+    "destructive": 5,
+}
+
+
+def _unknown(reason: str, rule_id: str = "shell-unknown") -> ShellVerdict:
+    return ShellVerdict("ask", "medium", reason, rule_id)
+
+
+def _combine(verdicts: Sequence[ShellVerdict | None]) -> ShellVerdict | None:
+    """One verdict for several commands that run together.
+
+    The strictest effect decides; the effect class is the one farthest from what
+    `--auto` approves, so `pytest; ssh host` is not a local check, and a child
+    Panda does not classify counts as unknown. Every child's read paths are kept,
+    so a denied path read by any command is still checked.
+    """
+
+    if all(v is None for v in verdicts):
         return None
-    return max(found, key=lambda item: SEVERITY[item.effect])
+    found = [v or _unknown("a command in the string is not classified") for v in verdicts]
+    worst = max(found, key=lambda item: SEVERITY[item.effect])
+    effect_class = max(
+        (item.effect_class for item in found), key=lambda c: _CLASS_RANK.get(c, 2)
+    )
+    paths = tuple(dict.fromkeys(path for item in found for path in item.read_paths))
+    if len(found) > 1 and effect_class == "read":
+        # Only a plain `git` argv runs isolated; inside a string it does not.
+        effect_class = "exec_unknown"
+    return ShellVerdict(
+        worst.effect, worst.risk, worst.reason, worst.rule_id, paths, effect_class
+    )
+
+
+def _string_verdicts(text: str, depth: int) -> list[ShellVerdict | None]:
+    verdicts: list[ShellVerdict | None] = [
+        classify_shell(cmd, depth + 1) for cmd in _split_command_string(text)
+    ]
+    if any(mark in text for mark in _SUBSTITUTIONS):
+        verdicts.append(
+            _unknown("command substitution cannot be classified", "shell-substitution")
+        )
+    return verdicts
 
 
 def _unwrap(program: str, args: list[str], depth: int) -> ShellVerdict | None:
@@ -373,17 +429,16 @@ def _unwrap(program: str, args: list[str], depth: int) -> ShellVerdict | None:
         else:
             index += 1
         if value is not None and (name in string_options or name[:2] in string_options):
-            nested += [classify_shell(cmd, depth + 1) for cmd in _split_command_string(value)]
+            nested += _string_verdicts(value, depth)
     for _ in range(_WRAPPER_POSITIONAL.get(program, 0)):
         if index < len(args) and not (program == "flock" and args[index].startswith("-")):
             index += 1
     if program == "flock" and index < len(args) and args[index] in {"-c", "--command"}:
         if index + 1 < len(args):
-            commands = _split_command_string(args[index + 1])
-            nested += [classify_shell(cmd, depth + 1) for cmd in commands]
-        return _worst(nested)
+            nested += _string_verdicts(args[index + 1], depth)
+        return _combine(nested)
     nested.append(classify_shell(args[index:], depth + 1))
-    return _worst(nested)
+    return _combine(nested)
 
 
 def _shell_string(args: list[str], depth: int) -> ShellVerdict | None:
@@ -392,15 +447,16 @@ def _shell_string(args: list[str], depth: int) -> ShellVerdict | None:
     for index, arg in enumerate(args):
         if arg == "-c" or (arg.startswith("-") and not arg.startswith("--") and "c" in arg):
             if index + 1 < len(args):
-                commands = _split_command_string(args[index + 1])
-                return _worst([classify_shell(cmd, depth + 1) for cmd in commands])
+                return _combine(_string_verdicts(args[index + 1], depth))
             return None
         if not arg.startswith("-"):
             return None
     return None
 
 
-def classify_shell(argv: Sequence[str], _depth: int = 0) -> ShellVerdict | None:
+def classify_shell(
+    argv: Sequence[str], _depth: int = 0, *, _scan_suffix: bool = True
+) -> ShellVerdict | None:
     """Return a verdict for commands this module understands, else None."""
 
     if not argv or _depth > 4:
@@ -417,9 +473,13 @@ def classify_shell(argv: Sequence[str], _depth: int = 0) -> ShellVerdict | None:
         return head
     # An unknown program followed by a known dangerous one (`mywrap git push --force`)
     # may be a wrapper Panda does not know: never let it look harmless.
+    if not _scan_suffix:
+        return None
+    # Each suffix is classified once, without its own suffix scan: rescanning the
+    # suffixes of every suffix was exponential in the number of `rm` tokens.
     for offset in range(1, len(argv)):
         if _program(argv[offset]) in _SUFFIX_PROGRAMS:
-            suffix = classify_shell(argv[offset:], _depth + 1)
+            suffix = classify_shell(argv[offset:], _depth + 1, _scan_suffix=False)
             if suffix is not None and SEVERITY[suffix.effect] >= SEVERITY["ask"]:
                 return ShellVerdict(
                     "ask",

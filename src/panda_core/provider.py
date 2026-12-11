@@ -312,7 +312,7 @@ def unique_tool_call_ids(messages: Sequence[dict[str, Any]]) -> list[dict[str, A
                 seen.add(new)
                 pending.setdefault(old, []).append(new)
                 renamed.append(call if new == old else {**call, "id": new})
-            out.append({**message, "tool_calls": renamed})
+            out.append(_rename_replayed_tool_uses({**message, "tool_calls": renamed}, calls))
             continue
         if role == "tool":
             old = str(message.get("tool_call_id") or "")
@@ -323,6 +323,41 @@ def unique_tool_call_ids(messages: Sequence[dict[str, Any]]) -> list[dict[str, A
                 continue
         out.append(message)
     return out
+
+
+def _rename_replayed_tool_uses(
+    message: dict[str, Any], original: list[Any]
+) -> dict[str, Any]:
+    """Give the replayed Anthropic `tool_use` blocks the same new ids as the calls.
+
+    Signed thinking blocks are replayed verbatim; only the `tool_use` ids change,
+    in call order, so the renamed results still pair with them.
+    """
+
+    meta = message.get("provider_meta")
+    if not isinstance(meta, dict):
+        return message
+    blocks = meta.get("anthropic_content")
+    if not isinstance(blocks, list):
+        return message
+    queue: dict[str, list[str]] = {}
+    for before, after in zip(original, message["tool_calls"], strict=False):
+        if isinstance(before, dict) and isinstance(after, dict):
+            queue.setdefault(str(before.get("id") or ""), []).append(str(after.get("id")))
+    changed = False
+    replayed: list[Any] = []
+    for block in blocks:
+        if isinstance(block, dict) and block.get("type") == "tool_use":
+            ids = queue.get(str(block.get("id") or ""))
+            if ids:
+                new = ids.pop(0)
+                if new != block.get("id"):
+                    block = {**block, "id": new}
+                    changed = True
+        replayed.append(block)
+    if not changed:
+        return message
+    return {**message, "provider_meta": {**meta, "anthropic_content": replayed}}
 
 
 def _pair_chat(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -474,8 +509,9 @@ def _tool_input(arguments: Any) -> dict[str, Any]:
         return {}
     try:
         value = json.loads(arguments)
-    except json.JSONDecodeError:
-        # The tool result already reports the parse failure to the model.
+    except (json.JSONDecodeError, RecursionError):
+        # The tool result already reports the parse failure (or the nesting) to the
+        # model; replaying the history must not abort the turn (R2-121).
         return {}
     return value if isinstance(value, dict) else {}
 

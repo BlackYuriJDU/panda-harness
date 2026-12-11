@@ -701,6 +701,7 @@ class PolicyEngine:
             and worst.effect == "allow"
             and base.effect == "ask"
             and base.rule_id in _CATCH_ALL
+            and not self._explicit_shell_ask(argv)
         ):
             # Only the catch-all asked and the program is a plain `git`, which the
             # tool runs isolated (gitsafe): the classifier knows it is read-only.
@@ -744,6 +745,24 @@ class PolicyEngine:
         if rule_id in built_in or rule_id in _BUILT_IN_IDS:
             return "built-in"
         return "classifier"
+
+    def _explicit_shell_ask(self, argv: Sequence[str]) -> bool:
+        """A rule other than the catch-all asks for this command, in any policy.
+
+        The baseline's catch-all can win an `ask` tie on risk, which would hide a
+        workspace rule that asks for exactly this command; that rule must keep the
+        command from being lifted to `allow`.
+        """
+
+        resource = shlex.join(_normalize_git(list(argv)))
+        sources = [self.policy.rules]
+        if self.baseline is not None:
+            sources.append(self.baseline.rules)
+        return any(
+            rule.effect == "ask" and rule.id not in _CATCH_ALL
+            for rules in sources
+            for rule in self.matching_rules("shell", resource, argv=argv, rules=rules)
+        )
 
     def denied_read_patterns(self) -> tuple[str, ...]:
         """Globs of every read rule that does not allow: excluded from git output."""
@@ -874,22 +893,30 @@ def _stricter(first: Decision, second: Decision) -> Decision:
     return second if key_second > key_first else first
 
 
+def _glob_literal(path: str) -> str:
+    """`path` as an fnmatch pattern that matches only itself."""
+
+    return "".join(f"[{ch}]" if ch in "*?[]" else ch for ch in path)
+
+
 def _read_targets(paths: Sequence[str], cwd: str) -> list[str]:
     """Each git path operand as written and as git resolves it from `cwd`.
 
-    `git diff -- data.txt` run in `secret/` reads `secret/data.txt`, so the read
-    rules must see that path; the bare operand is kept too, so a pattern such as
+    `git diff -- data.txt` run in `secret/` reads `secret/data.txt`, and
+    `./notes.txt` at the root reads `notes.txt`, so the read rules must see the
+    resolved path; the operand as written is kept too, so a pattern such as
     `*.env` still applies.
     """
 
     base = cwd.replace("\\", "/").strip("/")
     targets: list[str] = []
+    seen: set[str] = set()
     for path in paths:
-        targets.append(path)
-        if base and base != ".":
-            joined = posixpath.normpath(posixpath.join(base, path.replace("\\", "/")))
-            if joined not in targets:
-                targets.append(joined)
+        joined = posixpath.normpath(posixpath.join(base or ".", path.replace("\\", "/")))
+        for target in (path, joined):
+            if target not in seen:
+                seen.add(target)
+                targets.append(target)
     return targets
 
 
@@ -922,9 +949,11 @@ def engine_for(workspace: Any, policy: Policy, *, from_file: bool) -> PolicyEngi
         validator = PurePosixPath(str(workspace.config.validator).replace("\\", "/"))
         rel = validator.as_posix()
         if rel not in {"", "."} and not validator.is_absolute() and ".." not in validator.parts:
-            protected.append(rel)
+            # The configured names are literal paths: a `[` or `*` in them must not
+            # turn the protection into a pattern that misses the real file.
+            protected.append(_glob_literal(rel))
             if validator.parent.as_posix() not in {"", "."}:
-                protected.append(f"{validator.parent.as_posix()}/*")
+                protected.append(f"{_glob_literal(validator.parent.as_posix())}/*")
     except (AttributeError, TypeError, ValueError):
         pass
     return PolicyEngine(policy, root=workspace.root, baseline=baseline, protected=protected)

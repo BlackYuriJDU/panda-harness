@@ -33,7 +33,7 @@ from panda_core.mcp_client import StdioMCPClient
 from panda_core.policy import ENFORCED_ACTIONS, Decision, PolicyEngine
 from panda_core.process import run_command, scrubbed_env
 from panda_core.provider import status_snapshot
-from panda_core.redact import REDACTED, redact_text
+from panda_core.redact import REDACTED, redact_private_keys_keep_lines, redact_text
 from panda_core.registry import find_study, load_registry, load_study_card, parse_frontmatter
 from panda_core.safe_read import ensure_plain_path
 from panda_core.session import SessionLog
@@ -263,7 +263,8 @@ def _diff_preview(relative: str, before: str, after: str) -> str:
         tofile=f"b/{relative}",
         lineterm="",
     )
-    return _cap("\n".join(diff) or "(no textual change)", PREVIEW_LIMIT)
+    # Capped where the approval request is built, which records whether it was cut.
+    return "\n".join(diff) or "(no textual change)"
 
 
 def _blocked(
@@ -387,6 +388,10 @@ async def _ask(
     if ctx.approve is None:
         detail, step = _APPROVAL_NEXT_STEP["policy"]
         return _blocked(tool, decision, detail, next_step=step)
+    # The flag comes from the cut itself, never from the preview's tail (R2-404).
+    preview_complete = len(preview) <= PREVIEW_LIMIT
+    if not preview_complete:
+        preview = _cap(preview, PREVIEW_LIMIT)
     request = ApprovalRequest(
         tool=tool,
         action=action,
@@ -401,7 +406,7 @@ async def _ask(
         cwd=cwd,
         rule_source=ctx.policy.rule_source(decision.rule_id),
         payload_sha256=payload_sha256,
-        preview_complete="\n[truncated " not in preview[-120:],
+        preview_complete=preview_complete,
     )
     ctx.decided_by = None
     try:
@@ -426,10 +431,10 @@ def _schema_problem(schema: dict[str, Any], args: dict[str, Any]) -> str | None:
 
     from jsonschema import Draft202012Validator
 
+    # The advertised schema as is: an MCP server's schema that omits
+    # `additionalProperties` accepts extra keys, and Panda's own schemas set it.
     strict = dict(schema)
     strict.setdefault("type", "object")
-    if "properties" in strict:
-        strict.setdefault("additionalProperties", False)
     errors = sorted(Draft202012Validator(strict).iter_errors(args), key=lambda e: list(e.path))
     if not errors:
         return None
@@ -920,7 +925,7 @@ class ToolRegistry:
             tool=full,
             action="tool",
             resource=full,
-            preview=arguments[:PREVIEW_LIMIT],
+            preview=arguments,
             preview_kind="json",
         )
         if blocked:
@@ -991,7 +996,12 @@ class ToolRegistry:
             raise ToolInputError(
                 f"file is larger than {MAX_READ_BYTES} bytes; use grep or a narrower tool"
             )
-        text = path.read_text(encoding="utf-8", errors="replace")
+        # A key block goes before long lines are cut: a cut can keep `-----BEGIN`
+        # without the rest of the marker, and later redaction would then miss the
+        # key body on the following lines.
+        text = redact_private_keys_keep_lines(
+            path.read_text(encoding="utf-8", errors="replace")
+        )
         lines = text.splitlines()
         total = len(lines)
         if start > max(total, 1):

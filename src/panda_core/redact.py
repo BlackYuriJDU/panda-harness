@@ -37,8 +37,10 @@ _SAFE_COUNT_KEYS = {
 # from each keyword, never a backtracking pattern over the whole text (R2-220).
 _KEYWORD_RE = re.compile(
     r"(?i)(?:api[_-]?key|access[_-]?key|secret|token|password|passwd|passphrase|pwd"
-    r"|private[_-]?key|credential|authorization|cookie)s?(?![a-z])"
+    r"|private[_-]?key|credential|authorization|cookie)s?"
 )
+# A quoted value runs to its closing quote, commas and spaces included.
+_QUOTED_VALUE_LIMIT = 4096
 _NAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
 _SEP_RE = re.compile(r"[\"']?[ \t]{0,3}[=:][ \t]{0,3}([\"']?)")
 _VALUE_RE = re.compile(r"[^&\s\"',;}]{6,}")
@@ -89,8 +91,12 @@ _COOKIE_RE = re.compile(r"(?im)^((?:set-)?cookie:[ \t]*)\S.*$")
 _PEM_BEGIN = re.compile(r"-----BEGIN ((?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?)-----")
 
 
-def _redact_private_keys(text: str) -> str:
-    """Replace each key block; an unterminated key hides the rest of the text."""
+def _redact_private_keys(text: str, *, keep_lines: bool = False) -> str:
+    """Replace each key block; an unterminated key hides the rest of the text.
+
+    With `keep_lines`, the block's line breaks stay, so the lines after it keep
+    their numbers (read_file numbers lines and cuts long ones after this).
+    """
 
     parts: list[str] = []
     position = 0
@@ -100,15 +106,23 @@ def _redact_private_keys(text: str) -> str:
             parts.append(text[position:])
             break
         parts.append(text[position : begin.start()])
-        parts.append(REDACTED)
         marker = f"-----END {begin.group(1)}-----"
         end = text.find(marker, begin.end())
+        stop = len(text) if end < 0 else end + len(marker)
+        breaks = text.count("\n", begin.start(), stop) if keep_lines else 0
+        parts.append(REDACTED + "\n" * breaks)
         if end < 0:
             # No END marker (a block cut by an output cap): everything after
             # BEGIN may be key material.
             break
-        position = end + len(marker)
+        position = stop
     return "".join(parts)
+
+
+def redact_private_keys_keep_lines(text: str) -> str:
+    """Remove key blocks before a caller cuts lines, keeping the line numbering."""
+
+    return _redact_private_keys(text, keep_lines=True)
 
 
 def _is_secret_key(key: str) -> bool:
@@ -118,11 +132,35 @@ def _is_secret_key(key: str) -> bool:
     return bool(_SECRET_KEY_RE.search(normalized))
 
 
+def _word_ends(text: str, match: re.Match[str]) -> bool:
+    """The keyword ends an identifier part: `client_secret`, `clientSecretKey`.
+
+    A lowercase letter after it means an ordinary word (`Secretion`); an uppercase
+    one is a camelCase boundary, unless the keyword itself is uppercase (`SECRETION`).
+    """
+
+    end = match.end()
+    if end >= len(text) or not text[end].isalpha():
+        return True
+    if text[end].islower():
+        return False
+    return not match.group().isupper()
+
+
+def _value_span(text: str, start: int, quote: str) -> tuple[int, int] | None:
+    if quote:
+        close = text.find(quote, start, start + _QUOTED_VALUE_LIMIT)
+        if close > start:
+            return start, close
+    value = _VALUE_RE.match(text, start)
+    return (value.start(), value.end()) if value else None
+
+
 def _redact_assignments(text: str) -> str:
     out: list[str] = []
     cursor = 0
     for match in _KEYWORD_RE.finditer(text):
-        if match.start() < cursor:
+        if match.start() < cursor or not _word_ends(text, match):
             continue
         name_start, name_end = match.start(), match.end()
         floor, ceiling = max(0, name_start - 40), min(len(text), name_end + 40)
@@ -136,12 +174,12 @@ def _redact_assignments(text: str) -> str:
         sep = _SEP_RE.match(text, name_end)
         if sep is None:
             continue
-        value = _VALUE_RE.match(text, sep.end())
-        if value is None:
+        span = _value_span(text, sep.end(), sep.group(1))
+        if span is None:
             continue
-        out.append(text[cursor : value.start()])
+        out.append(text[cursor : span[0]])
         out.append(REDACTED)
-        cursor = value.end()
+        cursor = span[1]
     out.append(text[cursor:])
     return "".join(out)
 

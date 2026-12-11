@@ -414,8 +414,8 @@ fn decide_shell(policy: &PolicyDoc, text: &str) -> DecisionRow {
     };
     let mut worst_effect = verdict.effect.to_string();
     let mut worst_rule = verdict.rule_id.clone();
-    for path in &verdict.read_paths {
-        let read = decide_rules(policy, "read", path, None);
+    for path in read_targets(&verdict.read_paths) {
+        let read = decide_rules(policy, "read", &path, None);
         if read.effect != "allow" && severity(&read.effect) > severity(&worst_effect) {
             worst_effect = read.effect;
             worst_rule = read.rule_id.unwrap_or_else(|| "shell-git-read".into());
@@ -425,13 +425,72 @@ fn decide_shell(policy: &PolicyDoc, text: &str) -> DecisionRow {
         .first()
         .is_some_and(|first| first == "git" || first == "git.exe");
     let catch_all = matches!(base.rule_id.as_deref(), None | Some("shell-default-ask"));
-    if grantable && worst_effect == "allow" && base.effect == "ask" && catch_all {
+    if grantable
+        && worst_effect == "allow"
+        && base.effect == "ask"
+        && catch_all
+        && !explicit_shell_ask(policy, &argv)
+    {
         return decision("shell", &normalized, "allow", Some(worst_rule));
     }
     if severity(&worst_effect) < severity(&base.effect) {
         return decision("shell", &normalized, &base.effect, base.rule_id);
     }
     decision("shell", &normalized, &worst_effect, Some(worst_rule))
+}
+
+/// Mirrors `_read_targets` at the workspace root: each operand as written and
+/// normalized, so `./notes.txt` meets a rule for `notes.txt`.
+fn read_targets(paths: &[String]) -> Vec<String> {
+    let mut targets: Vec<String> = Vec::new();
+    for path in paths {
+        for target in [path.clone(), normpath(&path.replace('\\', "/"))] {
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+    }
+    targets
+}
+
+/// Python's `posixpath.normpath`.
+fn normpath(path: &str) -> String {
+    if path.is_empty() {
+        return ".".into();
+    }
+    let leading = if path.starts_with("//") && !path.starts_with("///") {
+        "//"
+    } else if path.starts_with('/') {
+        "/"
+    } else {
+        ""
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part != ".." || (leading.is_empty() && parts.is_empty()) || parts.last() == Some(&"..") {
+            parts.push(part);
+        } else if !parts.is_empty() {
+            parts.pop();
+        }
+    }
+    let joined = format!("{leading}{}", parts.join("/"));
+    if joined.is_empty() {
+        ".".into()
+    } else {
+        joined
+    }
+}
+
+/// Mirrors `_explicit_shell_ask`: a rule other than the catch-all asks for this
+/// command, so a read-only git command is not lifted to `allow`.
+fn explicit_shell_ask(policy: &PolicyDoc, argv: &[String]) -> bool {
+    let resource = shlex_join(&normalize_git(argv.to_vec()));
+    policy.rules.iter().any(|rule| {
+        rule.effect == "ask" && rule.id != "shell-default-ask" && rule.matches("shell", &resource)
+    })
 }
 
 pub fn decide(policy: &PolicyDoc, action: &str, resource: &str) -> DecisionRow {
@@ -507,7 +566,7 @@ fn fnmatch_with(pattern: &str, value: &str, fold: bool) -> bool {
 
 fn class_match(pattern: &[char], start: usize, value: Option<char>) -> Option<(bool, usize)> {
     let mut index = start + 1;
-    let negate = index < pattern.len() && (pattern[index] == '!' || pattern[index] == '^');
+    let negate = index < pattern.len() && pattern[index] == '!';
     if negate {
         index += 1;
     }

@@ -530,11 +530,12 @@ fn read_only(rest: &[String], config: bool) -> ShellVerdict {
     }
 }
 
-/// Python's `shlex.shlex(text, posix=True, punctuation_chars=True)` with
-/// `whitespace_split = True`: words, quotes, `#` comments and runs of `();<>|&`.
+/// Python's `shlex.shlex(text, posix=True, punctuation_chars="();<>|&\\n")` with
+/// `whitespace = " \\t\\r"`, `whitespace_split = True` and no comment characters:
+/// words, quotes and runs of punctuation, where a newline is punctuation.
 fn shlex_punctuation(text: &str) -> Option<Vec<String>> {
-    const PUNCTUATION: &str = "();<>|&";
-    const WHITESPACE: &str = " \t\r\n";
+    const PUNCTUATION: &str = "();<>|&\n";
+    const WHITESPACE: &str = " \t\r";
     #[derive(Clone, Copy, PartialEq)]
     enum State {
         Space,
@@ -563,14 +564,6 @@ fn shlex_punctuation(text: &str) -> Option<Vec<String>> {
             } else {
                 None
             };
-            let skip_line = |position: &mut usize| {
-                while *position < chars.len() {
-                    *position += 1;
-                    if chars[*position - 1] == '\n' {
-                        break;
-                    }
-                }
-            };
             match state {
                 State::Space => match next {
                     None => {
@@ -582,7 +575,6 @@ fn shlex_punctuation(text: &str) -> Option<Vec<String>> {
                             break;
                         }
                     }
-                    Some('#') => skip_line(&mut position),
                     Some('\\') => {
                         escaped = State::Word;
                         state = State::Escape;
@@ -630,13 +622,6 @@ fn shlex_punctuation(text: &str) -> Option<Vec<String>> {
                             break;
                         }
                     }
-                    Some('#') => {
-                        skip_line(&mut position);
-                        state = State::Space;
-                        if !token.is_empty() || quoted {
-                            break;
-                        }
-                    }
                     Some(ch) if state == State::Punct => {
                         if PUNCTUATION.contains(ch) {
                             token.push(ch);
@@ -675,17 +660,18 @@ fn shlex_punctuation(text: &str) -> Option<Vec<String>> {
     }
 }
 
-/// Commands in a shell string, split at `;`, `&&`, `||`, `|` and `&`.
+/// Commands in a shell string, split at `;`, `&&`, `||`, `|`, `&` and newlines.
 fn split_command_string(text: &str) -> Vec<Vec<String>> {
     let tokens = shlex_punctuation(text).unwrap_or_else(|| {
-        text.split(py_space)
+        text.replace('\n', " ; ")
+            .split(py_space)
             .filter(|part| !part.is_empty())
             .map(str::to_string)
             .collect()
     });
     let mut commands: Vec<Vec<String>> = vec![Vec::new()];
     for token in tokens {
-        if !token.is_empty() && token.chars().all(|ch| ";&|()".contains(ch)) {
+        if !token.is_empty() && token.chars().all(|ch| ";&|()\n".contains(ch)) {
             commands.push(Vec::new());
         } else if let Some(last) = commands.last_mut() {
             last.push(token);
@@ -697,17 +683,46 @@ fn split_command_string(text: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
-fn worst(verdicts: Vec<Option<ShellVerdict>>) -> Option<ShellVerdict> {
-    let mut best: Option<ShellVerdict> = None;
-    for item in verdicts.into_iter().flatten() {
-        let stricter = best
-            .as_ref()
-            .is_none_or(|current| severity(item.effect) > severity(current.effect));
-        if stricter {
-            best = Some(item);
+/// Shell syntax that runs a command the classifier cannot see as argv.
+const SUBSTITUTIONS: [&str; 4] = ["`", "$(", "<(", ">("];
+
+/// Mirrors `_combine`: the strictest child decides, a child the classifier does
+/// not know counts as `shell-unknown`, and every child's read paths are kept.
+fn combine(verdicts: Vec<Option<ShellVerdict>>) -> Option<ShellVerdict> {
+    if verdicts.iter().all(Option::is_none) {
+        return None;
+    }
+    let found: Vec<ShellVerdict> = verdicts
+        .into_iter()
+        .map(|item| item.unwrap_or_else(|| verdict("ask", "shell-unknown")))
+        .collect();
+    let mut paths: Vec<String> = Vec::new();
+    for item in &found {
+        for path in &item.read_paths {
+            if !paths.contains(path) {
+                paths.push(path.clone());
+            }
         }
     }
-    best
+    let mut best = found[0].clone();
+    for item in &found[1..] {
+        if severity(item.effect) > severity(best.effect) {
+            best = item.clone();
+        }
+    }
+    best.read_paths = paths;
+    Some(best)
+}
+
+fn string_verdicts(text: &str, depth: usize) -> Vec<Option<ShellVerdict>> {
+    let mut verdicts: Vec<Option<ShellVerdict>> = split_command_string(text)
+        .iter()
+        .map(|command| classify_at(command, depth + 1, true))
+        .collect();
+    if SUBSTITUTIONS.iter().any(|mark| text.contains(mark)) {
+        verdicts.push(Some(verdict("ask", "shell-substitution")));
+    }
+    verdicts
 }
 
 fn unwrap(program_name: &str, args: &[String], depth: usize) -> Option<ShellVerdict> {
@@ -750,9 +765,7 @@ fn unwrap(program_name: &str, args: &[String], depth: usize) -> Option<ShellVerd
         }
         if let Some(value) = value {
             if string_options.contains(&name) || string_options.contains(&prefix.as_str()) {
-                for command in split_command_string(&value) {
-                    nested.push(classify_at(&command, depth + 1));
-                }
+                nested.extend(string_verdicts(&value, depth));
             }
         }
     }
@@ -766,19 +779,17 @@ fn unwrap(program_name: &str, args: &[String], depth: usize) -> Option<ShellVerd
         && (args[index] == "-c" || args[index] == "--command")
     {
         if let Some(text) = args.get(index + 1) {
-            for command in split_command_string(text) {
-                nested.push(classify_at(&command, depth + 1));
-            }
+            nested.extend(string_verdicts(text, depth));
         }
-        return worst(nested);
+        return combine(nested);
     }
     let remaining = if index <= args.len() {
         &args[index..]
     } else {
         &[]
     };
-    nested.push(classify_at(remaining, depth + 1));
-    worst(nested)
+    nested.push(classify_at(remaining, depth + 1, true));
+    combine(nested)
 }
 
 /// `sh -c "git push --force"`: classify each command of the string.
@@ -786,11 +797,7 @@ fn shell_string(args: &[String], depth: usize) -> Option<ShellVerdict> {
     for (index, arg) in args.iter().enumerate() {
         if arg == "-c" || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('c')) {
             let text = args.get(index + 1)?;
-            let verdicts = split_command_string(text)
-                .iter()
-                .map(|command| classify_at(command, depth + 1))
-                .collect();
-            return worst(verdicts);
+            return combine(string_verdicts(text, depth));
         }
         if !arg.starts_with('-') {
             return None;
@@ -836,10 +843,10 @@ fn classify_program(program_name: &str, args: &[String]) -> Option<ShellVerdict>
 
 /// A verdict for commands the classifier understands, else None.
 pub fn classify_shell(argv: &[String]) -> Option<ShellVerdict> {
-    classify_at(argv, 0)
+    classify_at(argv, 0, true)
 }
 
-fn classify_at(argv: &[String], depth: usize) -> Option<ShellVerdict> {
+fn classify_at(argv: &[String], depth: usize, scan_suffix: bool) -> Option<ShellVerdict> {
     if argv.is_empty() || depth > 4 {
         return None;
     }
@@ -857,11 +864,15 @@ fn classify_at(argv: &[String], depth: usize) -> Option<ShellVerdict> {
     if let Some(head) = classify_program(&name, args) {
         return Some(head);
     }
+    if !scan_suffix {
+        return None;
+    }
     // An unknown program followed by a known dangerous one (`mywrap git push --force`)
-    // may be a wrapper Panda does not know: never let it look harmless.
+    // may be a wrapper Panda does not know: never let it look harmless. Each suffix
+    // is classified once, without its own suffix scan.
     for offset in 1..argv.len() {
         if SUFFIX_PROGRAMS.contains(&program(&argv[offset]).as_str()) {
-            if let Some(suffix) = classify_at(&argv[offset..], depth + 1) {
+            if let Some(suffix) = classify_at(&argv[offset..], depth + 1, false) {
                 if severity(suffix.effect) >= severity("ask") {
                     return Some(verdict("ask", "shell-wrapped-command"));
                 }
@@ -965,6 +976,40 @@ mod tests {
     }
 
     #[test]
+    fn newline_ends_a_command_and_unknown_children_count() {
+        assert_eq!(
+            split_command_string("pytest -q\nssh x"),
+            vec![
+                vec!["pytest".to_string(), "-q".to_string()],
+                vec!["ssh".to_string(), "x".to_string()],
+            ]
+        );
+        let newline = vec!["sh".into(), "-c".into(), "pytest -q\nssh x".into()];
+        assert_eq!(
+            classify_shell(&newline).map(|v| v.rule_id),
+            Some("shell-network".into())
+        );
+        let unknown = vec!["sh".into(), "-c".into(), "pytest -q; python3 -c x".into()];
+        assert_eq!(
+            classify_shell(&unknown).map(|v| (v.effect, v.rule_id)),
+            Some(("ask", "shell-unknown".into()))
+        );
+        let reads = vec![
+            "sh".into(),
+            "-c".into(),
+            "pytest; git diff -- s/a.txt".into(),
+        ];
+        assert_eq!(
+            classify_shell(&reads).map(|v| v.read_paths),
+            Some(vec!["s/a.txt".to_string()])
+        );
+        let many: Vec<String> = std::iter::once("unknown".to_string())
+            .chain(std::iter::repeat_n("rm".to_string(), 200))
+            .collect();
+        assert_eq!(classify_shell(&many), None);
+    }
+
+    #[test]
     fn punctuation_split_matches_python_shlex() {
         assert_eq!(
             split_command_string("a 'b c'|d;e&&f # g"),
@@ -972,7 +1017,7 @@ mod tests {
                 vec!["a".to_string(), "b c".to_string()],
                 vec!["d".to_string()],
                 vec!["e".to_string()],
-                vec!["f".to_string()],
+                vec!["f".to_string(), "#".to_string(), "g".to_string()],
             ]
         );
         assert_eq!(

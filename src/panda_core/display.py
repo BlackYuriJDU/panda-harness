@@ -74,11 +74,7 @@ class SafeWriter:
         self._stream = stream
 
     def write(self, text: str) -> int:
-        for pattern in (_OSC, _STRING_SEQ, _NON_SGR_CSI, _ESC_PAIR):
-            text = pattern.sub("", text)
-        text = _SINK_CONTROL.sub("", text)
-        text = _INVISIBLE.sub(lambda match: f"<U+{ord(match.group()):04X}>", text)
-        return self._stream.write(text)
+        return self._stream.write(_sink_text(text))
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._stream, name)
@@ -86,6 +82,51 @@ class SafeWriter:
 
 # Like _CONTROL but keeps ESC, which only survives as part of an SGR sequence.
 _SINK_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1a\x1c-\x1f\x7f-\x9f]")
+_SGR = re.compile(r"\x1b\[([0-9;]*)m")
+_LONE_ESC = re.compile(r"\x1b(?!\[[0-9;]*m)")
+# SGR parameters a corpus could use to hide text from the operator: conceal.
+_HIDING_SGR = frozenset({8})
+
+
+def _safe_sgr(match: re.Match[str]) -> str:
+    """Keep an SGR sequence without the parameters that hide text."""
+
+    params = [int(p) if p else 0 for p in match.group(1).split(";")]
+    kept: list[int] = []
+    index = 0
+    while index < len(params):
+        value = params[index]
+        if value in {38, 48, 58} and index + 1 < len(params):
+            width = 3 if params[index + 1] == 5 else 5 if params[index + 1] == 2 else 2
+            kept.extend(params[index : index + width])
+            index += width
+            continue
+        if value not in _HIDING_SGR:
+            kept.append(value)
+        index += 1
+    if not kept:
+        return ""
+    return "\x1b[" + ";".join(str(value) for value in kept) + "m"
+
+
+def _sink_text(text: str) -> str:
+    """What may reach the terminal: text, and complete SGR sequences without conceal.
+
+    Controls such as NUL go first, so they cannot split an ESC from its sequence
+    and rejoin it later; the passes then repeat until nothing changes, so no
+    removal can form a sequence that an earlier pass already let through.
+    """
+
+    text = _SINK_CONTROL.sub("", text)
+    while True:
+        before = text
+        for pattern in (_OSC, _STRING_SEQ, _NON_SGR_CSI, _ESC_PAIR):
+            text = pattern.sub("", text)
+        text = _SGR.sub(_safe_sgr, text)
+        text = _LONE_ESC.sub("", text)
+        if text == before:
+            break
+    return _INVISIBLE.sub(lambda match: f"<U+{ord(match.group()):04X}>", text)
 
 
 from rich.text import Text as _RichText  # noqa: E402 - after the patterns it uses
