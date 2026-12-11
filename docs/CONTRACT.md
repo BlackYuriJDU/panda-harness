@@ -246,10 +246,12 @@ lowering completion.
 | `panda` / `panda chat` | Open the cockpit; `--plain` opens the line REPL. |
 | `panda status` | Read-only workspace, provider, model, and last-session summary. |
 | `panda init` | Initialize or update a workspace (legacy OpenCode export is opt-in). |
+| `panda setup` | First-run wizard: scaffold and init, resolve the API key without echoing it, then run `doctor`; `--no-input` never prompts. |
 | `panda doctor` | Read-only diagnostics. `--validate` also runs the validator. |
 | `panda validate` | Run the canonical validator. |
 | `panda models` | List the provider catalogue with protocol, callable state, and key state. |
 | `panda run "<task>"` | Run one task headless through the agent loop. |
+| `panda bench` | Run the offline benchmark cases and compare them with `bench/baseline.json` (see §4.3). |
 | `panda session start` | Create a hash-chained session ledger. |
 | `panda session list` | List sessions, newest first. |
 | `panda session show <id>` | Show events and verification state. |
@@ -259,6 +261,9 @@ lowering completion.
 | `panda policy check <action> <resource>` | Evaluate one action. |
 | `panda policy explain <action> <resource>` | Show the matching rules. |
 | `panda policy show` | Print the effective policy. |
+| `panda auth set` | Store a provider key outside the workspace (prompted by default; an exported variable still wins). |
+| `panda auth status` | Show where the key would come from. Never prints it. |
+| `panda auth clear` | Remove the stored key. |
 | `panda study list` | List the study registry. |
 | `panda study show <id>` | Show one study card. |
 | `panda mcp serve` | Run the optional MCP server (stdio or loopback HTTP). |
@@ -287,11 +292,22 @@ panda chat [--model M] [--max-steps N] [--session ID] [--auto] [--private]
   the accumulated usage passes the limit. The check runs after each step, so the
   last call can overshoot by one step; cost only applies when the provider prices
   the call (unknown pricing is never guessed).
-- `--auto` approves every `ask` decision for the process. Without a human at a
-  prompt, `ask` is denied.
+- `--auto` approves the `ask` decisions for the process, **except those in the
+  `never_auto` class**: publishing (`git push`, rules `shell-push`, `shell-git-push`,
+  `git-push`) is never approved by `--auto` and stays denied unless a person answers
+  the prompt. Destructive and force operations are `hard_deny`, which `--auto` cannot
+  approve either. Without a human at a prompt, `ask` is denied.
+- **What is shown is what runs.** Text from the model, tools and the workspace is
+  printed literally in the REPL and in `panda run`: Rich markup is not interpreted,
+  terminal control sequences (OSC 52 clipboard, window title, `ESC[2J`, carriage
+  returns, C1 controls) are removed, and invisible bidirectional or zero-width
+  characters are shown as `<U+XXXX>`.
 - `--dry-run` records `run.plan`, prints model/provider/tools/session, closes the
   session as `planned`, and never calls the provider.
-- `--private` persists only the task hash and length; the text is not written.
+- `--private` keeps the task text and the assistant's prose out of the ledger: only their
+  SHA-256 and length are stored. Tool arguments (`tool.call`) and tool results are still
+  recorded because they are the provenance, and they can quote the task; `session.start`
+  still records the working directory and the git state.
 - `--json` suppresses streaming and prints one result object
   (`status`, `text`, `steps`, `tool_calls`, `usage`, `context_tokens`,
   `context_window`, `context_ratio`, `session_id`). `status` is `completed`,
@@ -511,6 +527,14 @@ files such as `.git/config`, `.netrc`, `.npmrc`, `.pypirc`, `.git-credentials`,
 `*.kdbx`, `*.keystore` and `secrets.*`, at the root and nested),
 force-push, history rewrites, recursive deletion, and release publishing.
 
+**The approval prompt shows what will run, or the action is not approved.** In the
+cockpit the preview is scrollable, shows how many lines are still hidden below, and
+`y`/Allow does nothing until the whole preview has been seen. A preview the tool
+shortened (`[truncated N chars]`) is flagged as such. Approving is armed 0.4 s after
+the prompt opens, so a `y` typed ahead is ignored, and a `high` or `critical` risk
+needs `y` twice (any other key cancels the first). `n`, `Esc` and Deny are immediate.
+Text in the prompt is sanitized and never interpreted as markup.
+
 An `ask` becomes an approval request with a single decision:
 **allow once** in the cockpit modal or the REPL prompt. There is no "remember"
 and no global allow. In `panda run` without `--auto`, an `ask` is denied and the
@@ -530,6 +554,14 @@ and `git branch --list` with a closed set of flags and no `rev:path`, absolute o
 `git diff -- .env` is refused. Anything else on `git` needs an approval, and a plain
 `git push origin fix-foo` is `ask`, no longer `hard_deny`. `node
 corpus/validation/validate.mjs` is no longer pre-approved: use the `validate` tool.
+
+**Enforced and planned actions.** Only `read`, `write`, `edit`, `shell` and `validate` are
+consulted by tools. The default policy still declares rules for `delete`, `git`, `network`,
+`webfetch`, `websearch`, `release`, `spend`, `tool`, `question`, `external_read` and
+`external_write`; they are **planned**: `panda policy check` answers them, but nothing
+enforces them yet, so for example the `release-publish` hard deny protects no tool today.
+The sets are `ENFORCED_ACTIONS` and `PLANNED_ACTIONS` in `panda_core.policy`, and a test
+fails if a declared action is in neither or if a planned action starts being consulted.
 
 **Built-in floor.** `.panda/policy.json` is workspace data and may be hostile, so
 the engine always adds a floor of `hard_deny` rules after loading it: every
@@ -557,10 +589,30 @@ canonical record without `hash`; `prev` is the previous record's hash. The ancho
 pins the tail `(seq, hash)`, so truncation is detectable. A missing anchor is a
 warning for legacy logs; a mismatched anchor is an error.
 
-A chat session records `session.start`, `user.message`, `assistant.message`,
+A chat session records `session.start`, `message.user`, `message.assistant`,
 `tool.call`, `tool.result`, `approval.*`, and a terminal `session.end` with the
 model and turn count. Redaction runs before hashing and persistence. `--private`
-keeps task text out of every record.
+keeps the task text and the assistant's prose out of the ledger (see §4.1).
+
+**Event reference.** These are all the event types the code writes:
+
+| Event | Written by | Meaning |
+|---|---|---|
+| `session.start` / `session.end` | session | Opens and closes a ledger. |
+| `session.recovered` | `panda session recover` | One unanchored event was adopted. |
+| `turn.start` / `turn.end` | agent | A turn; `turn.end` carries `status`, usage and `tree_sha256`. |
+| `message.user` / `message.assistant` | agent | The user message and each model step. |
+| `tool.call` / `tool.result` | agent | A tool call and its result, with file hashes for writes. |
+| `approval.request` / `approval.decision` | agent | An `ask` and its answer. |
+| `context.trim` | agent | Messages removed from the model context, with their hashes. |
+| `error` | agent | A typed error that ended the turn. |
+| `budget.exceeded` | agent | `--max-tokens` or `--max-cost` stopped the run. |
+| `hook.message` | agent | Text a hook appended to the conversation (hashed under `--private`). |
+| `tool.repair` | agent | A malformed tool call was sent back to the model once for repair. |
+| `mcp.call` | MCP client broker | A call to a tool on a configured MCP server, with its result state. |
+| `run.start` / `run.plan` / `run.end` / `run.error` | `panda run` | The headless run (`run.plan` for `--dry-run`). |
+| `validate.start` / `validate.result` / `validate.error` | `panda validate`, MCP | A validator run. |
+| `mcp.connect` / `policy.decision` / `note` | MCP service | An MCP connection, a denied or checked policy decision, a note. |
 
 `panda session verify` exits `1` if any session fails verification.
 
