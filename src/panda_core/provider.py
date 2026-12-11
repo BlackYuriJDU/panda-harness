@@ -58,7 +58,7 @@ from panda_core.config import (
     split_model,
 )
 from panda_core.credentials import get_api_key
-from panda_core.errors import ConfigError, ProviderError
+from panda_core.errors import ConfigError, ProtocolError, ProviderError
 from panda_core.protocols import (
     PROTOCOL_ANTHROPIC,
     PROTOCOL_GOOGLE,
@@ -402,6 +402,9 @@ def _tool_input(arguments: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+NO_TOOL_RESULT = "[no result was recorded for this tool call]"
+
+
 def _append_blocks(
     converted: list[dict[str, Any]], role: str, blocks: list[dict[str, Any]]
 ) -> None:
@@ -451,11 +454,49 @@ def _normalize_anthropic_turns(
                 filtered.append({"role": role, "content": kept})
         return filtered
 
+    def close_dangling(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Answer every `tool_use` that has no `tool_result` (ADP-001).
+
+        Anthropic rejects the request when a tool_use is not followed by its
+        result. A cancelled or failed turn can leave that shape in the history.
+        """
+
+        closed: list[dict[str, Any]] = []
+        for position, turn in enumerate(items):
+            closed.append(turn)
+            if turn["role"] != "assistant":
+                continue
+            ids = [
+                str(block["id"])
+                for block in turn["content"]
+                if block.get("type") == "tool_use" and block.get("id")
+            ]
+            following = items[position + 1] if position + 1 < len(items) else None
+            blocks = following["content"] if following and following["role"] == "user" else []
+            answered = {str(b.get("tool_use_id")) for b in blocks if b.get("type") == "tool_result"}
+            synthetic = [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": call_id,
+                    "content": NO_TOOL_RESULT,
+                    "is_error": True,
+                }
+                for call_id in ids
+                if call_id not in answered
+            ]
+            if not synthetic:
+                continue
+            if following is not None and following["role"] == "user":
+                following["content"] = synthetic + list(following["content"])
+            else:
+                closed.append({"role": "user", "content": synthetic})
+        return closed
+
     normalized = filter_orphans(turns)
     while normalized and normalized[0]["role"] == "assistant":
         normalized.pop(0)
     # Dropping an assistant can orphan the tool results of the next user turn.
-    normalized = filter_orphans(normalized)
+    normalized = close_dangling(filter_orphans(normalized))
     merged: list[dict[str, Any]] = []
     for turn in normalized:
         if merged and merged[-1]["role"] == turn["role"]:
@@ -735,7 +776,28 @@ def convert_messages_for_responses(
                     "content": [{"type": "input_text", "text": content}],
                 }
             )
-    return "\n\n".join(system_parts), items
+    return "\n\n".join(system_parts), _pair_responses_items(items)
+
+
+def _pair_responses_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Every `function_call` gets an output, and an output needs a call (ADP-001)."""
+
+    called = {i["call_id"] for i in items if i.get("type") == "function_call"}
+    answered = {i["call_id"] for i in items if i.get("type") == "function_call_output"}
+    paired: list[dict[str, Any]] = []
+    for item in items:
+        if item.get("type") == "function_call_output" and item["call_id"] not in called:
+            continue  # orphaned by trimming
+        paired.append(item)
+        if item.get("type") == "function_call" and item["call_id"] not in answered:
+            paired.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": item["call_id"],
+                    "output": NO_TOOL_RESULT,
+                }
+            )
+    return paired
 
 
 _GOOGLE_SCHEMA_DROP = frozenset(
@@ -895,7 +957,42 @@ def convert_messages_for_google(
         user_parts = [{"text": content}] if content else []
         user_parts += _google_images(_image_parts(message.get("content")))
         append("user", user_parts)
-    return system_parts, contents
+    return system_parts, _google_valid_start(contents)
+
+
+def _google_valid_start(contents: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Gemini rejects a history that starts with `model` (ADP-002).
+
+    Context trimming can leave a leading model turn. Drop it, and drop the
+    function responses whose call went with it (or that do not answer the
+    function calls of the turn right before them).
+    """
+
+    start = 0
+    while start < len(contents) and contents[start]["role"] == "model":
+        start += 1
+    cleaned: list[dict[str, Any]] = []
+    called: set[str] = set()
+    for turn in contents[start:]:
+        if turn["role"] == "model":
+            called = {
+                part["functionCall"]["name"] for part in turn["parts"] if "functionCall" in part
+            }
+            parts = list(turn["parts"])
+        else:
+            parts = [
+                part
+                for part in turn["parts"]
+                if "functionResponse" not in part or part["functionResponse"]["name"] in called
+            ]
+            called = set()
+        if not parts:
+            continue
+        if cleaned and cleaned[-1]["role"] == turn["role"]:
+            cleaned[-1]["parts"].extend(parts)
+        else:
+            cleaned.append({"role": turn["role"], "parts": parts})
+    return cleaned
 
 
 @dataclass(frozen=True)
@@ -1053,6 +1150,29 @@ def _anthropic_turn_metadata(
         else:
             ordered.append(dict(block))
     return {"anthropic_content": ordered}
+
+
+async def _sse_data(response: httpx.Response) -> AsyncIterator[str]:
+    """Yield the `data` of each server-sent event, per the SSE format (PROV-003).
+
+    An event ends at a blank line; its `data:` lines are joined with a newline;
+    comments and other fields are ignored. A partial last event is still delivered.
+    """
+
+    lines: list[str] = []
+    async for line in response.aiter_lines():
+        if line == "":
+            if lines:
+                yield "\n".join(lines).strip()
+                lines = []
+            continue
+        if line.startswith(":"):
+            continue
+        field, _, value = line.partition(":")
+        if field == "data":
+            lines.append(value[1:] if value.startswith(" ") else value)
+    if lines:
+        yield "\n".join(lines).strip()
 
 
 class OpenCodeProvider:
@@ -1376,6 +1496,14 @@ class OpenCodeProvider:
                 yield event
             return
 
+    _stream_serial = 0
+
+    def _generated_id(self, index: int) -> str:
+        # Ids the provider did not supply must stay unique across steps, or a
+        # later step collides with an earlier one when the history is replayed
+        # to a stricter protocol (PROV-004).
+        return f"call_{self._stream_serial}_{index}"
+
     async def _stream_once(
         self,
         messages: Sequence[dict[str, Any]],
@@ -1386,6 +1514,7 @@ class OpenCodeProvider:
         session_id: str,
         effort: str | None = None,
     ) -> AsyncIterator[ProviderEvent]:
+        self._stream_serial += 1
         protocol = self.protocol_for(model_id)
         if protocol == PROTOCOL_ANTHROPIC:
             async for event in self._stream_anthropic(
@@ -1478,6 +1607,7 @@ class OpenCodeProvider:
         finish_reason: str | None = None
         response_model: str | None = None
 
+        terminal = False
         try:
             async with self.client.stream(
                 "POST", self.chat_url, json=payload, headers=headers
@@ -1487,15 +1617,9 @@ class OpenCodeProvider:
                     raise _error_for_status(
                         response.status_code, body, retry_after=_retry_after(response)
                     )
-                async for line in response.aiter_lines():
-                    if not line:
-                        continue
-                    if line.startswith(":"):
-                        continue
-                    if not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
+                async for data in _sse_data(response):
                     if data == "[DONE]":
+                        terminal = True
                         break
                     try:
                         chunk = json.loads(data)
@@ -1527,6 +1651,7 @@ class OpenCodeProvider:
                     choice = choices[0] if isinstance(choices[0], dict) else {}
                     if choice.get("finish_reason"):
                         finish_reason = str(choice["finish_reason"])
+                        terminal = True
                     delta = choice.get("delta")
                     if not isinstance(delta, dict):
                         continue
@@ -1577,9 +1702,15 @@ class OpenCodeProvider:
 
         if finish_reason is None and self.settings.retry_partial:
             raise self._incomplete_stream(PROTOCOL_OPENAI_CHAT)
+        if not terminal:
+            raise ProtocolError(
+                "provider stream ended without a terminal event",
+                hint="the response was cut off; retry the turn",
+                details={"protocol": "openai-chat"},
+            )
         calls = tuple(
             ToolCall(
-                id=slot["id"] or f"call_{index}",
+                id=slot["id"] or self._generated_id(index),
                 name=slot["name"],
                 arguments=slot["arguments"],
             )
@@ -1643,6 +1774,7 @@ class OpenCodeProvider:
         finish_reason: str | None = None
         response_model: str | None = model_id
 
+        terminal = False
         try:
             async with self.client.stream(
                 "POST", self.anthropic_url, json=payload, headers=headers
@@ -1652,15 +1784,9 @@ class OpenCodeProvider:
                     raise _error_for_status(
                         response.status_code, body, retry_after=_retry_after(response)
                     )
-                async for line in response.aiter_lines():
-                    if not line:
-                        continue
-                    if line.startswith(":"):
-                        continue
-                    if not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
+                async for data in _sse_data(response):
                     if data == "[DONE]":
+                        terminal = True
                         break
                     try:
                         chunk = json.loads(data)
@@ -1672,6 +1798,8 @@ class OpenCodeProvider:
                     if not isinstance(chunk, dict):
                         continue
                     kind = chunk.get("type")
+                    if kind == "message_stop":
+                        terminal = True
                     if kind == "error":
                         raw_error = chunk.get("error")
                         message = (
@@ -1760,6 +1888,7 @@ class OpenCodeProvider:
                     if kind == "message_delta":
                         delta = chunk.get("delta")
                         if isinstance(delta, dict) and delta.get("stop_reason"):
+                            terminal = True
                             raw_reason = str(delta["stop_reason"])
                             finish_reason = ANTHROPIC_STOP_REASONS.get(raw_reason, raw_reason)
                         merge_usage(usage_raw, chunk.get("usage"))
@@ -1784,9 +1913,15 @@ class OpenCodeProvider:
         usage = parse_anthropic_usage(usage_raw)
         if usage is not None:
             yield UsageEvent(usage)
+        if not terminal:
+            raise ProtocolError(
+                "provider stream ended without a terminal event",
+                hint="the response was cut off; retry the turn",
+                details={"protocol": "anthropic"},
+            )
         calls = tuple(
             ToolCall(
-                id=slot["id"] or f"call_{index}",
+                id=slot["id"] or self._generated_id(index),
                 name=slot["name"],
                 arguments=slot["arguments"],
             )
@@ -1839,6 +1974,7 @@ class OpenCodeProvider:
         finish_reason: str | None = None
         response_model: str | None = None
 
+        terminal = False
         try:
             async with self.client.stream(
                 "POST", self.responses_url, json=payload, headers=headers
@@ -1848,15 +1984,9 @@ class OpenCodeProvider:
                     raise _error_for_status(
                         response.status_code, body, retry_after=_retry_after(response)
                     )
-                async for line in response.aiter_lines():
-                    if not line:
-                        continue
-                    if line.startswith(":"):
-                        continue
-                    if not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
+                async for data in _sse_data(response):
                     if data == "[DONE]":
+                        terminal = True
                         break
                     try:
                         chunk = json.loads(data)
@@ -1946,6 +2076,7 @@ class OpenCodeProvider:
                             yield TextDelta(delta)
                         continue
                     if kind in {"response.completed", "response.incomplete"}:
+                        terminal = True
                         frame = chunk.get("response")
                         if not isinstance(frame, dict):
                             continue
@@ -1982,9 +2113,15 @@ class OpenCodeProvider:
         usage = parse_responses_usage(usage_raw)
         if usage is not None:
             yield UsageEvent(usage)
+        if not terminal:
+            raise ProtocolError(
+                "provider stream ended without a terminal event",
+                hint="the response was cut off; retry the turn",
+                details={"protocol": "responses"},
+            )
         calls = tuple(
             ToolCall(
-                id=slot["id"] or f"call_{index}",
+                id=slot["id"] or self._generated_id(index),
                 name=slot["name"],
                 arguments=slot["arguments"],
             )
@@ -2031,6 +2168,7 @@ class OpenCodeProvider:
         response_model: str | None = None
         next_index = 0
 
+        terminal = False
         try:
             async with self.client.stream(
                 "POST", self.google_url(model_id), json=payload, headers=headers
@@ -2040,15 +2178,9 @@ class OpenCodeProvider:
                     raise _error_for_status(
                         response.status_code, body, retry_after=_retry_after(response)
                     )
-                async for line in response.aiter_lines():
-                    if not line:
-                        continue
-                    if line.startswith(":"):
-                        continue
-                    if not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
+                async for data in _sse_data(response):
                     if data == "[DONE]":
+                        terminal = True
                         break
                     try:
                         chunk = json.loads(data)
@@ -2099,7 +2231,7 @@ class OpenCodeProvider:
                             if not name:
                                 continue
                             call_id = str(call.get("id") or "").strip() or (
-                                f"call_{next_index}"
+                                self._generated_id(next_index)
                             )
                             if any(slot["id"] == call_id for slot in slots.values()):
                                 continue
@@ -2128,6 +2260,7 @@ class OpenCodeProvider:
                             )
                         reason = candidate.get("finishReason")
                         if reason:
+                            terminal = True
                             raw_reason = str(reason)
                             if raw_reason == "MALFORMED_FUNCTION_CALL":
                                 raise ProviderError(
@@ -2156,9 +2289,15 @@ class OpenCodeProvider:
         usage = parse_google_usage(usage_raw)
         if usage is not None:
             yield UsageEvent(usage)
+        if not terminal:
+            raise ProtocolError(
+                "provider stream ended without a terminal event",
+                hint="the response was cut off; retry the turn",
+                details={"protocol": "google"},
+            )
         calls = tuple(
             ToolCall(
-                id=slot["id"] or f"call_{index}",
+                id=slot["id"] or self._generated_id(index),
                 name=slot["name"],
                 arguments=slot["arguments"],
                 metadata=(

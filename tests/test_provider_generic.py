@@ -11,7 +11,7 @@ import httpx
 import pytest
 
 from panda_core.config import ProviderSettings
-from panda_core.errors import ProviderError
+from panda_core.errors import ProtocolError, ProviderError
 from panda_core.provider import (
     DoneEvent,
     OpenCodeProvider,
@@ -239,7 +239,13 @@ def test_non_claude_chat_keeps_temperature() -> None:
             "auto",
             lambda p: p["output_config"] == {"effort": "high"},
         ),
-        ("glm-5.2", "", "responses", lambda p: p["reasoning"] == {"effort": "high"}),
+        (
+            "glm-5.2",
+            # A Responses stream is complete only with its terminal event.
+            'data: {"type": "response.completed", "response": {}}\n\n',
+            "responses",
+            lambda p: p["reasoning"] == {"effort": "high"},
+        ),
     ],
 )
 def test_effort_goes_in_the_protocol_field(model, body, protocol, check) -> None:
@@ -495,12 +501,14 @@ def test_mid_stream_error_is_not_retryable_by_default_even_in_generic() -> None:
     assert handler.count == 1
 
 
-def test_cut_stream_is_accepted_without_retry_partial() -> None:
+def test_cut_stream_is_refused_without_retry_partial() -> None:
+    # Without retry_partial there is no retry, but a stream cut before its
+    # terminal event is still not a complete answer (PROV-002).
     handler = Sequence_((200, CUT_CHAT))
     provider = make(handler, "glm-5.2")
-    events = asyncio.run(collect(provider))
+    with pytest.raises(ProtocolError):
+        asyncio.run(collect(provider))
     assert handler.count == 1
-    assert [e.text for e in events if isinstance(e, TextDelta)] == ["partial"]
 
 
 def test_retry_delay_is_capped_by_settings() -> None:
