@@ -27,55 +27,72 @@ fn budget_chars(window: i64) -> i64 {
     scaled.max(4_000)
 }
 
-fn remove_at(
-    messages: &mut Vec<Value>,
-    index: usize,
-    goal: &mut Option<usize>,
-    latest: &mut Option<usize>,
-) -> Value {
-    let value = messages.remove(index);
-    if let Some(current) = *goal {
-        if current > index {
-            *goal = Some(current - 1);
+/// Trimming never drops the most recent messages unless the budget needs it.
+const KEEP_RECENT_MESSAGES: usize = 6;
+
+fn shift(position: &mut Option<usize>, start: usize, count: usize) {
+    if let Some(current) = *position {
+        if current >= start + count {
+            *position = Some(current - count);
         }
     }
-    if let Some(current) = *latest {
-        if current > index {
-            *latest = Some(current - 1);
-        }
-    }
-    value
 }
 
+/// Mirrors `ContextAssembler.trim`: the goal and the latest request stay, the
+/// recent window gives way only when the budget needs it, tool results leave
+/// with their assistant message, and one marker after the goal stands for
+/// everything removed.
 fn trim(messages: &mut Vec<Value>, window: i64) -> usize {
     let budget = budget_chars(window);
     let mut goal = messages.iter().position(|message| role(message) == "user");
     let mut latest = messages.iter().rposition(|message| role(message) == "user");
-    let mut dropped = 0_usize;
-    while messages.len() > 2 && messages_chars(messages) > budget {
-        let mut index = 1;
-        while index < messages.len() && (Some(index) == goal || Some(index) == latest) {
-            index += 1;
-        }
-        if index >= messages.len() {
-            break;
-        }
-        let head = remove_at(messages, index, &mut goal, &mut latest);
-        dropped += 1;
-        let paired = head.get("role").and_then(Value::as_str) == Some("assistant")
-            && head.get("tool_calls").is_some();
-        if paired {
-            while index < messages.len() && role(&messages[index]) == "tool" {
-                remove_at(messages, index, &mut goal, &mut latest);
-                dropped += 1;
+    let mut removed: Vec<Value> = Vec::new();
+    for keep_recent in [KEEP_RECENT_MESSAGES, 0] {
+        while messages_chars(messages) > budget {
+            let upper = messages.len().saturating_sub(keep_recent).max(1);
+            let Some(index) = (1..upper).find(|i| Some(*i) != goal && Some(*i) != latest) else {
+                break;
+            };
+            let mut end = index + 1;
+            if matches!(role(&messages[index]).as_str(), "assistant" | "tool") {
+                while end < messages.len() && role(&messages[end]) == "tool" {
+                    end += 1;
+                }
             }
-        }
-        while index < messages.len() && role(&messages[index]) == "tool" {
-            remove_at(messages, index, &mut goal, &mut latest);
-            dropped += 1;
+            let count = end - index;
+            shift(&mut goal, index, count);
+            shift(&mut latest, index, count);
+            removed.extend(messages.drain(index..end));
         }
     }
-    dropped
+    if !removed.is_empty() {
+        let mut tools: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        for message in &removed {
+            if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+                for call in calls {
+                    let name = call
+                        .get("function")
+                        .and_then(|function| function.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("?")
+                        .to_string();
+                    *tools.entry(name).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut content = format!("[contexto resumido: {} mensagens]", removed.len());
+        if !tools.is_empty() {
+            let listed: Vec<String> = tools.iter().map(|(name, count)| format!("{name} x{count}")).collect();
+            content.push_str(&format!("\nferramentas usadas nas mensagens removidas: {}", listed.join(", ")));
+        }
+        let position = match goal {
+            Some(index) => index + 1,
+            None if messages.first().map(role).as_deref() == Some("system") => 1,
+            None => 0,
+        };
+        messages.insert(position, json!({"role": "user", "content": content}));
+    }
+    removed.len()
 }
 
 fn project(messages: &[Value]) -> Vec<Value> {
@@ -209,18 +226,23 @@ mod tests {
         messages.push(json!({"role": "user", "content": "latest request"}));
         let dropped = trim(&mut messages, 1024);
         assert_eq!(dropped, 6);
-        assert_eq!(messages.len(), 3);
+        assert_eq!(messages.len(), 4);
         let roles: Vec<String> = messages.iter().map(role).collect();
         assert_eq!(
             roles,
             vec![
                 "system".to_string(),
                 "user".to_string(),
+                "user".to_string(),
                 "user".to_string()
             ]
         );
         assert_eq!(messages[1]["content"], "goal that must survive");
-        assert_eq!(messages[2]["content"], "latest request");
+        assert_eq!(
+            messages[2]["content"],
+            "[contexto resumido: 6 mensagens]\nferramentas usadas nas mensagens removidas: ? x3"
+        );
+        assert_eq!(messages[3]["content"], "latest request");
     }
 
     #[test]
