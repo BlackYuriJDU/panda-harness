@@ -156,8 +156,9 @@ class Testes(unittest.TestCase):
             self.assertTrue(completo)
 
     def test_repetido_sem_par_valido_nao_some(self):
-        falso = {"vereditos": [{"id": 1, "veredito": "repetido", "igual_a": 9}]}
-        self.assertEqual(self.lote(falso), ([True], 0, False))
+        for par in (9, 1, None, [], {}, True, "x", 1.5):
+            falso = {"vereditos": [{"id": 1, "veredito": "repetido", "igual_a": par}]}
+            self.assertEqual(self.lote(falso), ([True], 0, False), par)
 
     def test_modelo_que_confere_a_si_mesmo_nao_conta_como_conferencia(self):
         sim = {"vereditos": [{"id": 1, "veredito": "confirmado"}]}

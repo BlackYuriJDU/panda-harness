@@ -499,7 +499,8 @@ def revisar_lote(modelos, reserva, anexos, patches, chave_falha):
                 vereditos[str(v.get("id"))] = v
         for n in ids:
             v = vereditos.get(str(n), {})
-            texto, par = str(v.get("veredito", "")).lower(), v.get("igual_a")
+            texto, par = str(v.get("veredito", "")).lower(), str(v.get("igual_a"))
+            par = int(par) if re.fullmatch(r"[0-9]{1,4}", par) else None
             if texto.startswith("repet") and par in numero and par not in ids \
                     and numero[par]["autor"] != numero[n]["autor"]:
                 iguais.append((n, par))

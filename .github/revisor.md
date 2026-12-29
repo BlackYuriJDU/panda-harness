@@ -24,8 +24,10 @@ Códigos de saída, nomes de ferramentas MCP, IDs de schema e nomes de arquivo s
 deles, mudam o contrato e o `CHANGELOG.md`. Mudou schema, muda a fixture.
 
 - Aprovação sem resposta é negação. Dependência ausente é erro, nunca um desvio que pula a verificação.
-- A política do projeto só aperta a do usuário, nunca afrouxa. Regra restritiva fica por último.
-- Processo sobe com lista de argumentos, sem shell. Git roda isolado da configuração do repositório.
+- A política do projeto só aperta a embutida, a menos que o usuário tenha confiado naquele arquivo; mesmo confiada,
+  não passa do piso nem do classificador de shell. Regra restritiva fica por último.
+- Processo sobe com lista de argumentos, sem shell. Git que roda **sem aprovação** é
+  isolado da configuração do repositório; se não der para isolar, pede aprovação. O aprovado roda como foi pedido.
 - Segredo sai antes de log, sessão e envio ao provedor.
 - `opencode.jsonc` do usuário nunca é reescrito; JSON é mesclado, com cópia de segurança.
 - O corpus é validado pelo validador do corpus, não refeito em Python.
@@ -33,7 +35,8 @@ deles, mudam o contrato e o `CHANGELOG.md`. Mudou schema, muda a fixture.
 
 ## Erros que já aconteceram aqui
 
-- Conferir o caminho e abrir depois seguindo link. O arquivo é aberto sem seguir link, do começo ao fim.
+- Conferir o caminho e abrir depois seguindo link. O arquivo é aberto sem seguir link, do começo ao
+  fim. No Windows só existe a conferência antes de abrir: é limite conhecido, então não conte com mais que isso lá.
 - Permissão de comando por texto, não por argv: composição de shell passava.
 - Confiança dada a uma revisão e aplicada a outra. A confiança prende-se ao digest do que foi revisto.
 - Resposta do provedor cortada tratada como completa. O fluxo só termina com o fim próprio do protocolo.
