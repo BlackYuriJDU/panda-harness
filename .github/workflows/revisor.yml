@@ -42,7 +42,7 @@ jobs:
     outputs:
       pronto: ${{ steps.revisar.outputs.pronto }}
     steps:
-      - name: Codigo e regras da base (confiavel)
+      - name: Codigo e agente da base (confiavel)
         # actions/checkout v7
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -69,9 +69,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           HEAD_DIR: ${{ github.workspace }}/head
-          REGRAS: ${{ github.workspace }}/base/.github/revisor.md
+          AGENTE: ${{ github.workspace }}/base/.github/revisor.md
           SAIDA: ${{ runner.temp }}/resultado.json
-          SECO: ${{ (github.event_name == 'workflow_dispatch' || vars.REVISOR_SO_RESUMO != '') && '1' || '' }}
+          SECO: ${{ (github.event_name == 'workflow_dispatch' || (vars.REVISOR_MODO || 'comentar') != 'comentar') && '1' || '' }}
           COTA_MAXIMA: ${{ vars.REVISOR_COTA_MAXIMA || '80' }}
         run: |
           if [ ! -f base/.github/revisor/revisor.py ]; then
@@ -89,10 +89,10 @@ jobs:
 
   publicar:
     needs: analisar
-    # Com a variavel REVISOR_SO_RESUMO, nada vai para o PR: o resultado fica na aba Actions.
+    # REVISOR_MODO: comentar (no PR) ou resumo (so na aba Actions).
     if: >-
       github.event_name == 'pull_request' && needs.analisar.outputs.pronto == 'sim' &&
-      vars.REVISOR_SO_RESUMO == ''
+      (vars.REVISOR_MODO || 'comentar') == 'comentar'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

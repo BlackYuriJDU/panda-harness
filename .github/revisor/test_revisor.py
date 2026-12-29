@@ -80,6 +80,18 @@ class Testes(unittest.TestCase):
             self.assertEqual((sobra, nomes, corte), ([], ["dados.tsv (added)"], 0))
             self.assertEqual(r.montar_lotes(d, arquivos[1:2])[0], [[]])
 
+    def test_mostra_a_definicao_da_funcao_chamada(self):
+        with tempfile.TemporaryDirectory() as d:
+            subprocess.run(["git", "init", "-q", d], check=True)
+            with open(os.path.join(d, "lib.py"), "w") as f:
+                f.write("def log_abf(beta, se, w):\n    # w e variancia\n    return beta\n")
+            subprocess.run(["git", "-C", d, "add", "-A"], check=True)
+            patch = "@@ -1,1 +1,2 @@\n a = 1\n+x = log_abf(b, s, 0.2)"
+            texto = r.definicoes(d, {"filename": "uso.py", "patch": patch})
+            self.assertIn("lib.py:1", texto)
+            self.assertIn("w e variancia", texto)
+            self.assertEqual(r.definicoes(d, {"filename": "lib.py", "patch": patch}), "")
+
     def test_pr_grande_perde_contexto_antes_de_perder_arquivo(self):
         with tempfile.TemporaryDirectory() as d:
             subprocess.run(["git", "init", "-q", d], check=True)
@@ -125,6 +137,27 @@ class Testes(unittest.TestCase):
         self.assertEqual(self.lote(nao), ([], 1, True))
         for incompleto in ({"vereditos": []}, {"vereditos": [{"id": 1, "veredito": "talvez"}]}, None):
             self.assertEqual(self.lote(incompleto), ([True], 0, False), incompleto)
+
+    def test_o_mesmo_defeito_em_linhas_diferentes_vira_um_so(self):
+        for respostas in ({"m1": [2, 1], "m2": [1, 2]}, {"m1": [2, 1], "m2": None}):
+            def tentar(modelo, _pedido, _anexos, chave):
+                if chave == "vereditos":
+                    par = respostas[modelo]
+                    return {"vereditos": [{"id": par[0], "veredito": "repetido", "igual_a": par[1]}] if par else
+                            [{"id": 1, "veredito": "descartado"}]}
+                achado = ("divide", 3, "c = a / b") if modelo == "m1" else ("zero", 2, "b = 3", "alta")
+                return {"achados": [self.achado(*achado)]}
+
+            with mock.patch.object(r, "tentar", tentar):
+                _, mantidos, _, completo, _, _ = r.revisar_lote(
+                    ["m1", "m2"], None, {}, {"a.py": PATCH}, "nada")
+            self.assertEqual([(a["titulo"], a["dois"], a["gravidade"], a["tambem"]) for a in mantidos],
+                             [("divide", True, "alta", ["zero: x"])])
+            self.assertTrue(completo)
+
+    def test_repetido_sem_par_valido_nao_some(self):
+        falso = {"vereditos": [{"id": 1, "veredito": "repetido", "igual_a": 9}]}
+        self.assertEqual(self.lote(falso), ([True], 0, False))
 
     def test_modelo_que_confere_a_si_mesmo_nao_conta_como_conferencia(self):
         sim = {"vereditos": [{"id": 1, "veredito": "confirmado"}]}
