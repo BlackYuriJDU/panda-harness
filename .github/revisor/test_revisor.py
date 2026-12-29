@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import revisor as r  # noqa: E402
@@ -90,17 +91,73 @@ class Testes(unittest.TestCase):
             lotes, sobra, _, corte = r.montar_lotes(d, arquivos)
             self.assertEqual((len(lotes), sobra, corte), (1, [], 1))
 
-    def test_uniao_marca_o_que_os_dois_apontam(self):
+    def achado(self, titulo, linha, trecho, gravidade="media"):
+        return {"arquivo": "a.py", "linha": linha, "trecho": trecho, "titulo": titulo,
+                "cenario": "x", "gravidade": gravidade}
+
+    def test_uniao_junta_so_a_mesma_linha_e_guarda_os_dois_textos(self):
         patches = {"a.py": PATCH}
-        um = {"arquivo": "a.py", "linha": 3, "trecho": "c = a / b", "titulo": "divide", "cenario": "x",
-              "gravidade": "media"}
-        perto = {**um, "linha": 2, "trecho": "b = 3", "titulo": "zero", "gravidade": "alta"}
-        longe = {**um, "linha": 1, "trecho": "a = 1", "titulo": "outro"}
-        juntos = r.juntar([("m1", {"achados": [um]}), ("m2", {"achados": [perto, longe]})], patches)
-        self.assertEqual([(a["titulo"], a["dois"], a["gravidade"]) for a in juntos],
-                         [("divide", True, "alta"), ("outro", False, "media")])
-        # o mesmo modelo pode ter dois achados em linhas vizinhas
-        self.assertEqual(len(r.juntar([("m1", {"achados": [um, perto]})], patches)), 2)
+        um = self.achado("divide", 3, "c = a / b")
+        mesma = self.achado("outro defeito", 3, "", "alta")
+        vizinha = self.achado("zero", 2, "b = 3")
+        juntos = r.juntar([("m1", {"achados": [um]}), ("m2", {"achados": [mesma, vizinha]})], patches)
+        self.assertEqual([(a["titulo"], a["dois"], a["gravidade"], a["tambem"]) for a in juntos],
+                         [("divide", True, "alta", ["outro defeito: x"]), ("zero", False, "media", [])])
+
+    def lote(self, vereditos, segundo_responde=True):
+        """Um achado do primeiro modelo, conferido com a resposta dada."""
+        def tentar(modelo, _pedido, _anexos, chave):
+            if chave == "vereditos":
+                return vereditos
+            if modelo == "m1":
+                return {"achados": [self.achado("divide", 3, "c = a / b")]}
+            return {"achados": []} if segundo_responde else None
+
+        with mock.patch.object(r, "tentar", tentar):
+            _, mantidos, descartados, completo, _, _ = r.revisar_lote(
+                ["m1", "m2"], None, {}, {"a.py": PATCH}, "nada")
+        return [bool(a.get("sem_conferencia")) for a in mantidos], descartados, completo
+
+    def test_achado_so_some_com_descarte_explicito(self):
+        sim = {"vereditos": [{"id": 1, "veredito": "confirmado"}]}
+        nao = {"vereditos": [{"id": 1, "veredito": "descartado"}]}
+        self.assertEqual(self.lote(sim), ([False], 0, True))
+        self.assertEqual(self.lote(nao), ([], 1, True))
+        for incompleto in ({"vereditos": []}, {"vereditos": [{"id": 1, "veredito": "talvez"}]}, None):
+            self.assertEqual(self.lote(incompleto), ([True], 0, False), incompleto)
+
+    def test_modelo_que_confere_a_si_mesmo_nao_conta_como_conferencia(self):
+        sim = {"vereditos": [{"id": 1, "veredito": "confirmado"}]}
+        self.assertEqual(self.lote(sim, segundo_responde=False), ([True], 0, False))
+
+    def test_cota_vem_dentro_de_usage_e_sem_leitura_para(self):
+        def uso(**p):
+            return {"usage": {j: {"status": "ok", "percent": p.get(j, 0)}
+                              for j in ("rolling", "weekly", "monthly")}}
+        self.assertIsNone(r.ler_cota(uso(rolling=30, weekly=79, monthly=89), 80))
+        self.assertIn("rolling", r.ler_cota(uso(rolling=80), 80))
+        self.assertIn("weekly", r.ler_cota(uso(weekly=95), 80))
+        self.assertIn("monthly", r.ler_cota(uso(monthly=90), 80))
+        for estranho in ({}, [], uso(rolling=1)["usage"], {"usage": {"rolling": None}}):
+            self.assertIn("nao consegui", r.ler_cota(estranho, 80), estranho)
+
+    def test_nome_de_arquivo_nao_escapa_do_codigo(self):
+        s = r.local({"arquivo": "n\n\n@alguem`x\n\nf.md", "linha": 2})
+        self.assertEqual(s, "`n @alguem'x f.md:2`")
+
+    def test_imagem_por_referencia_e_crase_quebrada(self):
+        s = r.limpar("![p][t]\n\n[t]: //mal.invalid/i.png")
+        self.assertNotIn("[", s)
+        for truque in ("`a\n` @alguem `b`", "``a @alguem"):
+            self.assertNotIn("@alguem", r.limpar(truque), truque)
+        # crase escapada vira crase de verdade: o texto fica mesmo dentro de codigo
+        self.assertEqual(r.limpar("\\` @alguem `"), "` @alguem `")
+
+    def test_corpo_grande_e_dividido_sem_perder_achado(self):
+        textos = [f"<{n}>" + "x" * 5000 for n in range(24)]
+        grupos = r.em_grupos(textos)
+        self.assertTrue(all(len(g) <= 55_000 for g in grupos))
+        self.assertEqual("".join(grupos), "".join(textos))
 
     def test_pulo_por_cota_nao_avanca_o_commit(self):
         base = {"sha": "b" * 40, "anterior": "a" * 40, "parou": "cota", "achados": []}

@@ -251,7 +251,10 @@ def montar_lotes(raiz, arquivos):
 # ---------- modelo ----------
 
 def cota_estourada(chave, maximo):
-    """None se pode seguir; texto se deve parar. Evita cair no saldo pago."""
+    """None se pode seguir; texto se deve parar.
+
+    Sem leitura clara da cota, para: seguir poderia cair no saldo pago.
+    """
     req = urllib.request.Request(URL_USO, headers={
         "Authorization": "Bearer " + chave, "User-Agent": "revisor"})
     try:
@@ -260,14 +263,20 @@ def cota_estourada(chave, maximo):
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
             raise SystemExit(f"A chave nao vale para o OpenCode Go (HTTP {e.code}).")
-        aviso(f"Nao consegui ver a cota (HTTP {e.code}).")
-        return None
-    except Exception as e:  # rede fora: revisa mesmo assim
-        aviso(f"Nao consegui ver a cota ({type(e).__name__}).")
-        return None
+        return f"nao consegui conferir a cota do Go (HTTP {e.code})"
+    except Exception as e:
+        return f"nao consegui conferir a cota do Go ({type(e).__name__})"
+    return ler_cota(dados, maximo)
+
+
+def ler_cota(dados, maximo):
+    uso = dados.get("usage") if isinstance(dados, dict) else None
     for janela, teto in (("rolling", maximo), ("weekly", maximo), ("monthly", max(maximo, 90))):
-        p = (dados.get(janela) or {}).get("percent")
-        if isinstance(p, (int, float)) and p >= teto:
+        medidor = uso.get(janela) if isinstance(uso, dict) else None
+        p = medidor.get("percent") if isinstance(medidor, dict) else None
+        if not isinstance(p, (int, float)):
+            return f"nao consegui ler a cota do Go ({janela})"
+        if p >= teto or medidor.get("status") == "rate-limited":
             return f"cota do Go ({janela}) em {p}%"
     return None
 
@@ -374,7 +383,7 @@ def ancorar(linha, trecho, linhas):
 
 
 def juntar(respostas, patches):
-    """Une os achados. O que dois modelos apontam no mesmo lugar ja conta como confirmado."""
+    """Une os achados. So a mesma linha (ou o mesmo trecho) junta dois achados, e nenhum texto se perde."""
     ordem = {"alta": 0, "media": 1, "baixa": 2}
     todos = []
     for autor, resposta in respostas:
@@ -384,10 +393,13 @@ def juntar(respostas, patches):
                 continue
             igual = next((x for x in todos if x["fp"] == a["fp"] or (
                 x["autor"] != autor and x["arquivo"] == a["arquivo"]
-                and x["linha"] and a["linha"] and abs(x["linha"] - a["linha"]) <= 1)), None)
+                and x["linha"] and x["linha"] == a["linha"])), None)
             if igual is None:
-                todos.append({**a, "autor": autor, "dois": False})
-            elif igual["autor"] != autor:
+                todos.append({**a, "autor": autor, "dois": False, "tambem": []})
+                continue
+            if a["titulo"] != igual["titulo"]:
+                igual["tambem"].append(f"{a['titulo']}: {a['cenario']}")
+            if igual["autor"] != autor:
                 igual["dois"] = True
                 igual["gravidade"] = min(igual["gravidade"], a["gravidade"], key=ordem.get)
     return todos
@@ -424,18 +436,27 @@ def revisar_lote(modelos, reserva, anexos, patches, chave_falha):
                         "vereditos"))
     mantidos = [a for a in candidatos if a["dois"]]
     descartados, completo = 0, True
-    for grupo, resposta in zip(grupos.values(), em_paralelo(tarefas)):
-        if resposta is None:
-            completo = False
-            mantidos += [{**a, "sem_conferencia": True} for a in grupo]
-            continue
-        sim = {str(v.get("id")) for v in resposta["vereditos"]
-               if isinstance(v, dict) and str(v.get("veredito", "")).lower().startswith("confirm")}
-        aprovados = [a for n, a in enumerate(grupo, 1) if str(n) in sim]
-        mantidos += aprovados
-        descartados += len(grupo) - len(aprovados)
+    for (conferente, grupo), resposta in zip(grupos.items(), em_paralelo(tarefas)):
+        vereditos = {}
+        for v in (resposta or {}).get("vereditos", []):
+            if isinstance(v, dict):
+                vereditos[str(v.get("id"))] = str(v.get("veredito", "")).lower()
+        for n, a in enumerate(grupo, 1):
+            v = vereditos.get(str(n), "")
+            if v.startswith("descart"):
+                descartados += 1
+            elif v.startswith("confirm") and conferente != a["autor"]:
+                mantidos.append(a)
+            else:  # sem veredito, ou o autor conferindo a si mesmo: fica, mas avisado
+                completo = False
+                mantidos.append({**a, "sem_conferencia": True})
     resumo = next((str(r.get("resumo")) for _, r in ok if r.get("resumo")), "")
     return resumo, mantidos, descartados, completo, responderam, falhas
+
+
+def commit_do_checkout(raiz):
+    r = subprocess.run(["git", "-C", raiz, "rev-parse", "HEAD"], capture_output=True, text=True, check=True)
+    return r.stdout.strip()
 
 
 def analisar():
@@ -456,6 +477,9 @@ def analisar():
     if ((dados["head"].get("repo") or {}).get("full_name")) != repo:
         raise SystemExit("PR de fork: nao revisado.")
     sha = dados["head"]["sha"]
+    if commit_do_checkout(raiz) != sha:
+        print("::notice::O PR avancou depois do checkout; a execucao do commit novo revisa.")
+        return None
     _, anterior, _, ditos = estado_anterior(repo, pr)
     if seco:
         anterior, ditos = None, []
@@ -530,13 +554,17 @@ def gravar(resultado, seco):
 
 def limpar(texto, maximo=1200):
     """Texto do modelo nao marca ninguem, nao carrega imagem e nao cria link."""
-    texto = str(texto)[:maximo].replace("```", "'''").replace("revisor:", "revisor ")
-    partes = re.split(r"(`[^`\n]*`)", texto)
+    texto = str(texto)[:maximo].replace("revisor:", "revisor ")
+    # So sobra crase simples e aos pares em cada linha: assim o que tratamos como codigo e codigo.
+    texto = re.sub(r"\\*`+", "`", texto)
+    linhas = [x if x.count("`") % 2 == 0 else x.replace("`", "'") for x in texto.splitlines()]
+    partes = re.split(r"(`[^`\n]*`)", "\n".join(linhas))
     for i in range(0, len(partes), 2):  # fora de codigo entre crases
         p = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", partes[i])
         p = re.sub(r"\[([^\]]*)\]\(([^)]*)\)", r"\1 (\2)", p)
         p = re.sub(r"((?:https?://|www\.)[^\s`)]+)", r"`\1`", p)
-        p = p.replace("<", "&lt;")
+        # Sem colchete vivo nao ha imagem nem link por referencia.
+        p = p.replace("<", "&lt;").replace("[", "&#91;")
         partes[i] = re.sub(r"@(?=[A-Za-z0-9])", "@\u200b", p)
     return "".join(partes)
 
@@ -548,18 +576,24 @@ def cercar(codigo):
     return f"{cerca}\n{codigo}\n{cerca}"
 
 
+def nome_seguro(nome):
+    """Nome de arquivo numa linha so, sem crase: nao escapa do trecho de codigo."""
+    return re.sub(r"[\s\x00-\x1f\x7f]+", " ", nome).replace("`", "'").strip()[:300]
+
+
 def local(a):
-    nome = a["arquivo"].replace("`", "'")
+    nome = nome_seguro(a["arquivo"])
     return f"`{nome}:{a['linha']}`" if a["linha"] else f"`{nome}`"
 
 
 def texto_achado(a, com_local=False):
-    nota = " (apontado por dois modelos)" if a.get("dois") else \
+    nota = " (os dois modelos apontaram esta linha)" if a.get("dois") else \
         " (sem conferencia)" if a.get("sem_conferencia") else ""
     partes = [f"**[{a['gravidade']}]** {limpar(a['titulo'], 160).replace(chr(10), ' ')}{nota}"]
     if com_local:
         partes.append(local(a))
     partes.append(limpar(a["cenario"]))
+    partes += ["Tambem nesta linha: " + limpar(t) for t in a.get("tambem", [])[:4]]
     if a["sugestao"].strip():
         partes.append("Sugestao (confira antes de usar):\n" + cercar(a["sugestao"]))
     partes.append(f"<!-- revisor:fp={a['fp']} -->")
@@ -587,7 +621,7 @@ def texto_resumo(r, novos):
         partes.append(f"So os arquivos mudados desde `{r['desde'][:7]}`.")
     if r["nao_revisados"]:
         partes.append("**Ficaram de fora (PR grande):** " + ", ".join(
-            f"`{n.replace('`', '')}`" for n in r["nao_revisados"][:40]))
+            f"`{nome_seguro(n)}`" for n in r["nao_revisados"][:40]))
     if r.get("corte"):
         partes.append("PR grande: revisei pelo diff, sem ler os arquivos inteiros.")
     if r.get("so_nome"):
@@ -597,6 +631,16 @@ def texto_resumo(r, novos):
     nomes = " + ".join(m.split("/")[-1].split("#")[0] for m in r["modelos"])
     partes.append(f"<sub>{nomes} no OpenCode Go. Commit `{r['sha'][:7]}`. Pode errar.</sub>")
     return "\n\n".join(partes)
+
+
+def em_grupos(textos, maximo=55_000):
+    """Junta textos em corpos que cabem no limite do GitHub, sem cortar nenhum."""
+    grupos = [""]
+    for t in textos:
+        if grupos[-1] and len(grupos[-1]) + len(t) > maximo:
+            grupos.append("")
+        grupos[-1] += t
+    return grupos
 
 
 def publicar():
@@ -615,12 +659,14 @@ def publicar():
         soltos = [a for a in novos if a not in presos]
 
         def revisao(presos, soltos):
-            corpo = f"Revisao automatica: {len(novos)} achado(s) no commit `{r['sha'][:7]}`."
-            corpo += "".join("\n\n---\n\n" + texto_achado(a, com_local=True) for a in soltos)
-            api("POST", f"/repos/{repo}/pulls/{pr}/reviews", {
-                "commit_id": r["sha"], "event": "COMMENT", "body": corpo[:60_000],
-                "comments": [{"path": a["arquivo"], "line": a["linha"], "side": "RIGHT",
-                              "body": texto_achado(a)} for a in presos]})
+            abre = f"Revisao automatica: {len(novos)} achado(s) no commit `{r['sha'][:7]}`."
+            for n, corpo in enumerate(em_grupos(
+                    ["\n\n---\n\n" + texto_achado(a, com_local=True) for a in soltos])):
+                api("POST", f"/repos/{repo}/pulls/{pr}/reviews", {
+                    "commit_id": r["sha"], "event": "COMMENT", "body": abre + corpo,
+                    "comments": [] if n else [
+                        {"path": a["arquivo"], "line": a["linha"], "side": "RIGHT",
+                         "body": texto_achado(a)} for a in presos]})
 
         try:
             revisao(presos, soltos)
